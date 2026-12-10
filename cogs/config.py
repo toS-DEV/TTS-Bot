@@ -10,10 +10,15 @@ from services.config_store import ConfigStore
 class ConfigCog(commands.Cog):
     """設定関係のコマンドと永続化処理を管理する Cog"""
 
-    def __init__(self, bot: commands.Bot, logger: logging.Logger):
+    def __init__(
+        self,
+        bot: commands.Bot,
+        logger: logging.Logger,
+        config_store: ConfigStore | None = None,
+    ):
         self.bot = bot
         self.logger = logger.getChild("config")
-        self.config_store = ConfigStore(logger=self.logger)
+        self.config_store = config_store or ConfigStore(logger=self.logger)
 
     @app_commands.command(
         name="auto_join",
