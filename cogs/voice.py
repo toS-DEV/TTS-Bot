@@ -30,12 +30,14 @@ class VoiceCog(commands.Cog):
         audio_engine: AudioEngine,
         logger: logging.Logger,
         user_dict_manager: UserDictionaryManager | None = None,
+        dict_manager: DictionaryManager | None = None,
+        config_store: ConfigStore | None = None,
     ):
         self.bot = bot
         self.audio_engine = audio_engine
         self.logger = logger.getChild("voice")
-        self.config_store = ConfigStore(logger=self.logger)
-        self.dict_manager = DictionaryManager()
+        self.config_store = config_store or ConfigStore(logger=self.logger)
+        self.dict_manager = dict_manager or DictionaryManager()
         self.user_dict_manager = user_dict_manager or getattr(bot, "user_dict_manager", None)
         self.text_channels: dict[int, discord.TextChannel] = {}
         self.voice_clients: dict[int, discord.VoiceClient] = {}
@@ -205,6 +207,7 @@ class VoiceCog(commands.Cog):
     @app_commands.command(
         name="autojoin", description="自動参加するボイスチャンネルと読み上げテキストチャンネルを設定します。"
     )
+    @app_commands.default_permissions(manage_guild=True)
     @app_commands.describe(
         voice_channel="自動参加対象のボイスチャンネル",
         text_channel="読み上げ対象のテキストチャンネル (指定しない場合は現在のチャンネル)",
