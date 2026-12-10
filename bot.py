@@ -15,6 +15,7 @@ from cogs.voice import VoiceCog
 from services.audio_engine import AudioEngine
 from services.bump_server import BumpServer
 from services.cache_manager import VoiceCacheManager
+from services.config_store import ConfigStore
 from services.dictionary_manager import DictionaryManager
 from services.user_dictionary_manager import UserDictionaryManager
 
@@ -30,6 +31,7 @@ class MyBot(commands.Bot):
 
         # 共通マネージャー・サービスの初期化
         self.cache_manager = VoiceCacheManager(max_size_mb=2048)
+        self.config_store = ConfigStore(logger=self.logger)
         self.dict_manager = DictionaryManager()
         self.user_dict_manager = UserDictionaryManager()
         self.voice_cog: VoiceCog | None = None
@@ -74,12 +76,17 @@ class MyBot(commands.Bot):
         self.audio_engine.start()
 
         # 2. Cog の追加（明示的にインスタンス化して追加）
-        config_cog = ConfigCog(self, self.logger)
+        config_cog = ConfigCog(self, self.logger, config_store=self.config_store)
         dict_cog = DictionaryCog(self, dict_manager=self.dict_manager)
         user_dict_cog = UserDictionaryCog(self, user_dict_manager=self.user_dict_manager)
         
         self.voice_cog = VoiceCog(
-            self, self.audio_engine, self.logger, user_dict_manager=self.user_dict_manager
+            self,
+            self.audio_engine,
+            self.logger,
+            user_dict_manager=self.user_dict_manager,
+            dict_manager=self.dict_manager,
+            config_store=self.config_store,
         )
 
         await self.add_cog(config_cog)
@@ -111,8 +118,8 @@ class MyBot(commands.Bot):
         # リソースの破棄処理
         if hasattr(self, "audio_engine"):
             self.audio_engine.stop()
-        if self.voice_cog and hasattr(self.voice_cog, "config_store"):
-            self.voice_cog.config_store.save_prefs()
+        if hasattr(self, "config_store"):
+            self.config_store.save_prefs()
         await super().close()
         logger.info("Closed")
 
