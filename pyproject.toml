@@ -1,20 +1,18 @@
 [project]
 name = "simplettsbot"
 version = "0.1.0"
-description = "Add your description here"
+description = "Discord読み上げBot（COEIROINK連携）"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
+    "aiohttp>=3.9",
+    "alkana>=0.0.3",
     "coloredlogs>=15.0.1",
-    "discord>=2.3.2",
-    "dotenv>=0.9.9",
-    "requests>=2.34.2",
-    "typing>=3.10.0.0",
-    "typing-extensions>=4.16.0",
+    "discord.py[voice]>=2.3.2",
+    "emoji>=2.8",
+    "python-dotenv>=1.0",
+    "requests>=2.31",
 ]
-
-[project.scripts]
-simplettsbot = "simplettsbot:main"
 
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]
