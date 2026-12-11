@@ -1,6 +1,7 @@
-import json
 import logging
 from pathlib import Path
+
+from services.json_store import load_json, save_json_atomic
 
 
 class UserDictionaryManager:
@@ -18,23 +19,20 @@ class UserDictionaryManager:
         self.load_dictionary()
 
     def load_dictionary(self) -> None:
-        """JSONファイルからデータをロード"""
-        if not self.file_path.exists():
-            self._dict = {}
-            return
-
-        try:
-            with self.file_path.open("r", encoding="utf-8") as f:
-                self._dict = json.load(f)
-        except (json.JSONDecodeError, OSError) as e:
-            self.logger.error(f"ユーザー辞書の読み込みに失敗しました: {e}")
+        """JSONファイルからデータをロード（破損時は load_json が退避する）"""
+        raw = load_json(self.file_path, {}, self.logger)
+        if isinstance(raw, dict):
+            self._dict = raw
+        else:
+            self.logger.error(
+                f"ユーザー辞書の形式が不正なため空として扱います: {type(raw).__name__}"
+            )
             self._dict = {}
 
     def save_dictionary(self) -> None:
-        """JSONファイルへ保存"""
+        """JSONファイルへアトミック保存"""
         try:
-            with self.file_path.open("w", encoding="utf-8") as f:
-                json.dump(self._dict, f, ensure_ascii=False, indent=4)
+            save_json_atomic(self.file_path, self._dict)
         except OSError as e:
             self.logger.error(f"ユーザー辞書の保存に失敗しました: {e}")
 
