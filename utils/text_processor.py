@@ -10,8 +10,22 @@ import alkana
 import discord
 import emoji
 
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
-OWNER_DISPLAY_NAME = os.getenv("OWNER_DISPLAY_NAME", "マスター")
+from utils.normalize import katakana_to_hiragana, normalize_for_synthesis
+
+
+def _owner_id() -> int:
+    """OWNER_ID を呼び出し時に読む。
+
+    import 時に読むと、load_dotenv() より先にこのモジュールが
+    import された場合に未設定（0）で固定されてしまうため。
+    """
+    raw = os.getenv("OWNER_ID", "").strip()
+    return int(raw) if raw.isdigit() else 0
+
+
+def _owner_display_name() -> str:
+    """OWNER_DISPLAY_NAME を呼び出し時に読む（理由は _owner_id と同じ）。"""
+    return os.getenv("OWNER_DISPLAY_NAME", "マスター")
 
 # テキスト置換用正規表現パターン
 REPLACEMENT_PATTERNS = {
@@ -23,15 +37,41 @@ REPLACEMENT_PATTERNS = {
 
 @runtime_checkable
 class DictManager(Protocol):
-    """辞書マネージャーのプロトコル定義"""
-    def get_all(self) -> dict[str, str]: ...
+    """辞書マネージャーのプロトコル定義（root/server/user マージ済み辞書を返す）"""
+    def get_all(
+        self,
+        guild_id: int | None = None,
+        user_id: int | None = None,
+    ) -> dict[str, str]: ...
 
 
 def get_effective_name(user_id: int, original_name: str) -> str:
     """IDがオーナーなら設定された名前を、そうでなければ元の名前を返す"""
-    if user_id == OWNER_ID:
-        return OWNER_DISPLAY_NAME
+    if user_id == _owner_id():
+        return _owner_display_name()
     return original_name
+
+
+def _apply_custom_dict(
+    text: str,
+    dict_manager: DictManager | object,
+    guild_id: int | None = None,
+    user_id: int | None = None,
+) -> str:
+    """マージ済みカスタム辞書を適用する。
+
+    長い単語を優先して置換することで、短い単語が長い単語の
+    一部に先に当たってしまう部分一致の競合を減らす。
+    """
+    if not isinstance(dict_manager, DictManager):
+        return text
+    custom_dict = dict_manager.get_all(guild_id=guild_id, user_id=user_id)
+    for word, reading in sorted(
+        custom_dict.items(), key=lambda item: len(item[0]), reverse=True
+    ):
+        if word:
+            text = text.replace(word, reading)
+    return text
 
 
 def split_text(text: str) -> list[str]:
@@ -227,8 +267,13 @@ def process_text(
     guild: discord.Guild | None,
     dict_manager: DictManager | object,
     bot: discord.Client,
-) -> str:  # ← 戻り値を str に変更するよ
-    """読み上げ用テキストの整形・変換メイン処理"""
+    user_id: int | None = None,
+) -> str:
+    """読み上げ用テキストの整形・変換メイン処理。
+
+    辞書は guild / user_id に対応するレイヤーをマージして適用する
+    （root < server < user）。
+    """
     if not text:
         return ""
 
@@ -253,11 +298,13 @@ def process_text(
     # 7. 連続単語の集約
     text = _summarize_continuous_words(text)
 
-    # 8. カスタム辞書適用
-    if isinstance(dict_manager, DictManager):
-        custom_dict = dict_manager.get_all()
-        for word, reading in custom_dict.items():
-            text = text.replace(word, reading)
+    # 8. カスタム辞書適用（レイヤーマージ・長い単語優先）
+    text = _apply_custom_dict(
+        text,
+        dict_manager,
+        guild_id=guild.id if guild else None,
+        user_id=user_id,
+    )
 
     # 9. 英語音訳 (alkana)
     text = _apply_alkana(text)
@@ -267,23 +314,33 @@ def process_text(
     text = text.replace("?", "？")
     text = re.sub(r"。{2,}", "。", text)
 
+    # 11. 最終段: 合成向け正規化（alkana のカタカナ出力や辞書の読みも
+    #     ひらがなに統一され、キャッシュキーが表記ゆれで割れなくなる）
+    text = normalize_for_synthesis(text)
+
     return text.strip()
 
 
-def process_name(name: str, dict_manager: DictManager | object) -> str:
-    """ユーザー表示名を読み上げ用に整形"""
+def process_name(
+    name: str,
+    dict_manager: DictManager | object,
+    guild_id: int | None = None,
+    user_id: int | None = None,
+) -> str:
+    """ユーザー表示名を読み上げ用に整形（辞書はレイヤーマージを適用）"""
     split_match = re.search(r"[@\[\(\/＼／]", name)
     if split_match:
         name = name[: split_match.start()]
 
     name = unicodedata.normalize("NFKC", name).lower().strip()
 
-    if isinstance(dict_manager, DictManager):
-        custom_dict = dict_manager.get_all()
-        for word, reading in custom_dict.items():
-            name = name.replace(word, reading)
+    name = _apply_custom_dict(
+        name, dict_manager, guild_id=guild_id, user_id=user_id
+    )
 
     name = _apply_alkana(name)
+    # 本文（process_text）と同じくひらがなに統一する
+    name = katakana_to_hiragana(name)
     return name[:10].strip()
 
 
@@ -325,6 +382,7 @@ def _replace_mentions(
     text: str, guild: discord.Guild | None, bot: discord.Client
 ) -> str:
     """メンションタグを名前テキストへ変換"""
+    owner_id = _owner_id()
     user_ids: list[str] = re.findall(r"<@!?([0-9]+)>", text)
     for uid in user_ids:
         uid_int = int(uid)
@@ -332,7 +390,7 @@ def _replace_mentions(
         raw_name = member.display_name if member else "不明なユーザー"
 
         name = get_effective_name(uid_int, raw_name)
-        suffix = "" if uid_int == OWNER_ID else "さん"
+        suffix = "" if uid_int == owner_id else "さん"
 
         text = text.replace(f"<@{uid}>", f" {name}{suffix} ").replace(
             f"<@!{uid}>", f" {name}{suffix} "
