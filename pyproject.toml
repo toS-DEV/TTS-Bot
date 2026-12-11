@@ -9,6 +9,12 @@ dependencies = [
     "alkana>=0.0.3",
     "coloredlogs>=15.0.1",
     "discord.py[voice]>=2.3.2",
+    # davey 0.2.0 は破壊的変更（process_commit/process_welcome が鍵を
+    # 更新しなくなり prepare_transition/execute_transition が必須）で、
+    # discord.py 2.7.1 が未対応のため DAVE セッションが ready にならず
+    # 音声が無音になる（発話インジケータだけ出る）。対応版が出るまで
+    # 0.1 系に固定する。
+    "davey>=0.1.4,<0.2",
     "emoji>=2.8",
     "python-dotenv>=1.0",
     "requests>=2.31",
