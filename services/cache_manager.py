@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
+"""音声キャッシュファイルの作成・取得・自動削除を管理するサービス。
+
+キャッシュキーは「正規化済みテキスト + speaker_uuid + style_id」。
+同じテキストでも話者・スタイルが違えば別キャッシュになる。
+合成側（audio_engine）も同じ正規化済みテキストを COEIROINK に送る
+ため、キーと実音声の内容が一致する。
+"""
 import hashlib
 import json
 import logging
+from contextlib import suppress
 from pathlib import Path
+
+from services.json_store import save_json_atomic
+from utils.normalize import normalize_for_synthesis
 
 
 class VoiceCacheManager:
@@ -20,16 +31,26 @@ class VoiceCacheManager:
         # キャッシュディレクトリが存在しなければ作成
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
-    def get_cache_path(self, text: str, speaker_id: str | int) -> Path:
-        """テキストとスピーカーIDのハッシュからキャッシュパスを生成"""
-        hash_str = hashlib.md5(f"{text}_{speaker_id}".encode()).hexdigest()
-        
-        # ★ キャッシュ生成の準備として、メタデータ(JSON)も保存しておく
+    def get_cache_path(self, text: str, speaker_uuid: str, style_id: int) -> Path:
+        """正規化済みテキスト・話者・スタイルのハッシュからキャッシュパスを生成"""
+        normalized_text = normalize_for_synthesis(text)
+        # 区切りに NUL を使い、フィールド境界の曖昧さでキーが衝突しないようにする
+        key_material = f"{normalized_text}\0{speaker_uuid}\0{style_id}"
+        hash_str = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
+
+        # メタデータ(JSON)も保存しておく（単語検索でのキャッシュ削除用）。
+        # 書き込みはアトミックに行い、途中終了で壊れたJSONを残さない。
         meta_path = self.cache_dir / f"{hash_str}.json"
         if not meta_path.exists():
             try:
-                with meta_path.open("w", encoding="utf-8") as f:
-                    json.dump({"text": text}, f, ensure_ascii=False)
+                save_json_atomic(
+                    meta_path,
+                    {
+                        "text": normalized_text,
+                        "speaker_uuid": speaker_uuid,
+                        "style_id": style_id,
+                    },
+                )
             except OSError as e:
                 self.logger.error(f"メタデータの保存に失敗: {e}")
 
@@ -37,40 +58,50 @@ class VoiceCacheManager:
 
     def clean_cache(self) -> None:
         """キャッシュ全体の容量が上限を超えている場合、古い順に削除"""
-        # .wav ファイルを対象にする
-        files = [p for p in self.cache_dir.glob("*.wav") if p.is_file()]
-        total_size = sum(f.stat().st_size for f in files)
+        # .wav ファイルを対象にする。走査中に消えたファイルは無視する。
+        entries: list[tuple[Path, int, float]] = []
+        for path in self.cache_dir.glob("*.wav"):
+            with suppress(OSError):
+                if path.is_file():
+                    stat = path.stat()
+                    entries.append((path, stat.st_size, stat.st_atime))
 
+        total_size = sum(size for _, size, _ in entries)
         if total_size <= self.max_size_bytes:
             return
 
         # 最終アクセス日時（atime）が古い順にソート
-        files.sort(key=lambda p: p.stat().st_atime)
+        entries.sort(key=lambda entry: entry[2])
 
-        while total_size > self.max_size_bytes and files:
-            file_to_remove = files.pop(0)
+        while total_size > self.max_size_bytes and entries:
+            file_to_remove, file_size, _ = entries.pop(0)
+            meta_file = file_to_remove.with_suffix(".json")
             try:
-                file_size = file_to_remove.stat().st_size
-                meta_file = file_to_remove.with_suffix(".json")
-
                 # .wav と対になる .json も削除
                 file_to_remove.unlink()
-                if meta_file.exists():
+                with suppress(FileNotFoundError):
                     meta_file.unlink()
-
-                total_size -= file_size
-                self.logger.info(
-                    f"Cache cleared: {file_to_remove.name} ({file_size} bytes)"
-                )
             except FileNotFoundError:
                 continue
+            except OSError as e:
+                self.logger.error(f"キャッシュ削除失敗 ({file_to_remove.name}): {e}")
+                continue
+
+            total_size -= file_size
+            self.logger.info(
+                f"Cache cleared: {file_to_remove.name} ({file_size} bytes)"
+            )
 
     def clear_cache_containing(self, word: str) -> int:
         """指定された単語を含むテキストの音声キャッシュを検索して削除する"""
         if not word:
             return 0
 
-        target_word = word.lower()
+        # メタデータ側は正規化済みテキストなので、検索語も同じ正規化を通す。
+        # 旧形式メタデータ（未正規化）にも当たるよう、読んだ側も正規化する。
+        target_word = normalize_for_synthesis(word)
+        if not target_word:
+            return 0
         deleted_count = 0
 
         # メタデータファイル(.json)を検索
@@ -83,12 +114,12 @@ class VoiceCacheManager:
                 with meta_file.open("r", encoding="utf-8") as f:
                     data = json.load(f)
 
-                cached_text = data.get("text", "").lower()
+                cached_text = normalize_for_synthesis(str(data.get("text", "")))
 
                 # 2. 登録単語が含まれているか判定
                 if target_word in cached_text:
                     wav_file = meta_file.with_suffix(".wav")
-                    
+
                     # 3. wavファイルがあれば削除（失敗してもjsonの削除へ進めるように分離）
                     if wav_file.exists():
                         try:

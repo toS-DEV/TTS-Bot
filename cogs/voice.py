@@ -56,14 +56,52 @@ class VoiceCog(commands.Cog):
                     name = os.path.splitext(file)[0]
                     self.se_keywords[name] = os.path.join(self.se_dir, file)
 
-    def get_style(self, user_id: int) -> tuple[str, int]:
-        default_uuid, default_style_id = Models.get_default_style()
-        def_val = {"uuid": default_uuid, "style_id": default_style_id}
-        style_pref = self.config_store.get_pref(
-            user_id, "style", def_val, lambda s: isinstance(s, dict) and "uuid" in s
-        )
-        s_dict = cast(VoiceStyle, style_pref)
-        return str(s_dict["uuid"]), int(s_dict["style_id"])
+    @staticmethod
+    def _parse_style_pref(value: object) -> tuple[str, int] | None:
+        """保存済みスタイル設定 {"uuid": ..., "style_id": ...} を検証して返す。"""
+        if not isinstance(value, dict):
+            return None
+        s_dict = cast(VoiceStyle, value)
+        uuid = s_dict.get("uuid")
+        if not isinstance(uuid, str) or not uuid:
+            return None
+        try:
+            return uuid, int(s_dict["style_id"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def get_style(
+        self, user_id: int, guild_id: int | None = None
+    ) -> tuple[str, int]:
+        """実際に使うスタイルを (uuid, style_id) で返す。
+
+        優先順位: ユーザーが明示設定したスタイル > ギルドのデフォルト
+        > Models のデフォルト。has_pref で明示設定の有無を見るのは、
+        get_pref が未設定時にデフォルトを書き込んでしまい、
+        ギルド設定より優先されてしまうのを防ぐため。
+        """
+        if self.config_store.has_pref(user_id, "style"):
+            parsed = self._parse_style_pref(
+                self.config_store.get_user_pref(user_id, "style")
+            )
+            if parsed is not None:
+                return parsed
+        if guild_id is not None:
+            parsed = self._parse_style_pref(
+                self.config_store.get_guild_pref(guild_id, "style")
+            )
+            if parsed is not None:
+                return parsed
+        return Models.get_default_style()
+
+    def _cleanup_guild(self, guild_id: int) -> None:
+        """切断時にギルド単位の状態をすべて破棄する（冪等）。"""
+        self.text_channels.pop(guild_id, None)
+        self.voice_clients.pop(guild_id, None)
+        self.voice_channels.pop(guild_id, None)
+        self.last_speaker_id.pop(guild_id, None)
+        self.last_speak_time.pop(guild_id, None)
+        self.audio_engine.clear_guild_data(guild_id)
 
     # ------------------------------------------------------------------
     # 自動参加 & ボイス状態更新イベント
@@ -73,6 +111,24 @@ class VoiceCog(commands.Cog):
         self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
     ) -> None:
         """ユーザーのVC入退出を監視し、自動参加および無人切断を行う"""
+        # Bot 自身が VC から切断された場合（管理者に切断された等）は、
+        # member.bot の早期 return より前に状態をクリーンアップする。
+        # 自分で disconnect() した場合もこのイベントが来るが、
+        # _cleanup_guild は冪等なので二重実行しても問題ない。
+        if (
+            self.bot.user is not None
+            and member.id == self.bot.user.id
+            and before.channel is not None
+            and after.channel is None
+            and member.guild
+        ):
+            self._cleanup_guild(member.guild.id)
+            self.logger.info(
+                f"Bot was disconnected from VC in {member.guild.name}; "
+                "cleaned up guild state"
+            )
+            return
+
         if member.bot or not member.guild:
             return
 
@@ -99,10 +155,13 @@ class VoiceCog(commands.Cog):
                         self.text_channels[guild_id] = text_channel
                         self.voice_channels[guild_id] = after.channel
 
+                        style_uuid, style_id = self.get_style(guild.me.id, guild_id)
                         await self.audio_engine.enqueue({
                             "guild_id": guild_id,
                             "author_id": guild.me.id,
                             "content": f"自動参加しました。【{after.channel.name}】の読み上げを開始します。",
+                            "style_uuid": style_uuid,
+                            "style_id": style_id,
                             "sequence_number": 0,
                             "total_segments": 1,
                         })
@@ -166,16 +225,24 @@ class VoiceCog(commands.Cog):
             if user_reading:
                 name_to_read = user_reading
             else:
-                clean_name = logic.process_name(member.display_name, self.dict_manager)
+                clean_name = logic.process_name(
+                    member.display_name,
+                    self.dict_manager,
+                    guild_id=guild_id,
+                    user_id=member.id,
+                )
                 name_to_read = f"{clean_name if clean_name else '名無し'}さん"
 
             full_text = f"{name_to_read}{action_text}"
+            style_uuid, style_id = self.get_style(member.id, guild_id)
 
             await self.audio_engine.enqueue(
                 {
                     "guild_id": guild_id,
                     "author_id": member.id,
                     "content": full_text,
+                    "style_uuid": style_uuid,
+                    "style_id": style_id,
                     "sequence_number": 0,
                     "total_segments": 1,
                     "effects": cast(dict[str, bool] | None, name_effects),
@@ -193,9 +260,7 @@ class VoiceCog(commands.Cog):
                     if vc.is_connected():
                         await vc.disconnect()
 
-                    self.text_channels.pop(guild_id, None)
-                    self.voice_clients.pop(guild_id, None)
-                    self.voice_channels.pop(guild_id, None)
+                    self._cleanup_guild(guild_id)
                     self.logger.info(
                         f"Auto-left {bot_vc.name} in {guild.name} (No human members left)"
                     )
@@ -283,8 +348,8 @@ class VoiceCog(commands.Cog):
         self.voice_clients[guild_id] = vc
         self.voice_channels[guild_id] = channel
 
-        # 3. style_uuid と group_id を取得してキューに投入
-        style_uuid, _ = self.get_style(guild.me.id)
+        # 3. スタイルと group_id を取得してキューに投入
+        style_uuid, style_id = self.get_style(guild.me.id, guild_id)
         group_id = self.audio_engine.generate_group_id(guild_id)
 
         await self.audio_engine.enqueue({
@@ -293,6 +358,7 @@ class VoiceCog(commands.Cog):
             "author_id": guild.me.id,
             "content": f"【{channel.name}】に参加しました。",
             "style_uuid": style_uuid,
+            "style_id": style_id,
             "sequence_number": 0,
             "total_segments": 1,
         })
@@ -323,10 +389,13 @@ class VoiceCog(commands.Cog):
             vc = self.voice_clients[guild.id]
             guild_id = guild.id
 
+            style_uuid, style_id = self.get_style(guild.me.id, guild_id)
             await self.audio_engine.enqueue({
                 "guild_id": guild_id,
                 "author_id": guild.me.id,
                 "content": "読み上げを終わります",
+                "style_uuid": style_uuid,
+                "style_id": style_id,
                 "sequence_number": 0,
                 "total_segments": 1,
             })
@@ -340,9 +409,7 @@ class VoiceCog(commands.Cog):
             if vc.is_connected():
                 await vc.disconnect()
 
-            self.text_channels.pop(guild_id, None)
-            self.voice_clients.pop(guild_id, None)
-            self.voice_channels.pop(guild_id, None)
+            self._cleanup_guild(guild_id)
         else:
             await interaction.followup.send("Botはボイスチャンネルに参加していません。", ephemeral=True)
 
@@ -372,7 +439,13 @@ class VoiceCog(commands.Cog):
         is_continuous = (self.last_speaker_id.get(guild_id) == message.author.id and (now - last_time).total_seconds() < 60)
 
         # 1. テキストの基本整形（文字置換や辞書適用）
-        processed_text = logic.process_text(message.content, message.guild, self.dict_manager, self.bot)
+        processed_text = logic.process_text(
+            message.content,
+            message.guild,
+            self.dict_manager,
+            self.bot,
+            user_id=message.author.id,
+        )
 
         # 2. 句読点や改行で本文を文ごとに分割
         raw_segments = [s for s in logic.split_text(processed_text) if s.strip()]
@@ -398,7 +471,12 @@ class VoiceCog(commands.Cog):
             if user_reading:
                 name = f"{user_reading}。 "
             else:
-                clean_name = logic.process_name(message.author.display_name, self.dict_manager)
+                clean_name = logic.process_name(
+                    message.author.display_name,
+                    self.dict_manager,
+                    guild_id=guild_id,
+                    user_id=message.author.id,
+                )
                 name = f"{clean_name if clean_name else '名無し'}さん。 "
 
             segments_with_effects.append((name, name_effects))
@@ -420,7 +498,13 @@ class VoiceCog(commands.Cog):
                 combined_effects = {**line_effects, **inline_effects}
 
                 # テキストの基本整形（辞書適用や文字置換など）
-                processed_chunk = logic.process_text(text_chunk, message.guild, self.dict_manager, self.bot)
+                processed_chunk = logic.process_text(
+                    text_chunk,
+                    message.guild,
+                    self.dict_manager,
+                    self.bot,
+                    user_id=message.author.id,
+                )
 
                 # 句読点などで細かくセグメント分割
                 raw_segments = [s for s in logic.split_text(processed_chunk) if s.strip()]
@@ -434,8 +518,8 @@ class VoiceCog(commands.Cog):
         total_segments = len(segments_with_effects)
         group_id = self.audio_engine.generate_group_id(guild_id)
         
-        # ユーザーごとのボイススタイルを取得
-        style_uuid, _ = self.get_style(message.author.id)
+        # ユーザーごとのボイススタイルを取得（未設定ならギルドデフォルト）
+        style_uuid, style_id = self.get_style(message.author.id, guild_id)
 
         for seq_idx, (content, effects) in enumerate(segments_with_effects):
             se_path = self.se_keywords.get(content)
@@ -453,7 +537,9 @@ class VoiceCog(commands.Cog):
                     }
                 )
             else:
-                cache_path = self.audio_engine.cache_manager.get_cache_path(content, style_uuid)
+                cache_path = self.audio_engine.cache_manager.get_cache_path(
+                    content, style_uuid, style_id
+                )
                 if cache_path.exists():
                     # 2. キャッシュが存在する場合は直接再生キューへ
                     await self.audio_engine.enqueue_play_waiting(
@@ -474,6 +560,7 @@ class VoiceCog(commands.Cog):
                             "author_id": message.author.id,
                             "content": content,
                             "style_uuid": style_uuid,
+                            "style_id": style_id,
                             "sequence_number": seq_idx,
                             "total_segments": total_segments,
                             "effects": cast(dict[str, bool] | None, effects),

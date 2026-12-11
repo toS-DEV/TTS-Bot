@@ -35,6 +35,8 @@ class MyBot(commands.Bot):
         self.dict_manager = DictionaryManager()
         self.user_dict_manager = UserDictionaryManager()
         self.voice_cog: VoiceCog | None = None
+        # BumpServer はデフォルト無効。有効化された場合のみ setup_hook で作る。
+        self.bump_server: BumpServer | None = None
 
         # AudioEngine の初期化（VoiceCog の voice_clients を安全に参照）
         self.audio_engine = AudioEngine(
@@ -63,9 +65,11 @@ class MyBot(commands.Bot):
             return self.voice_cog.voice_clients.get(guild_id)
         return None
 
-    def _get_user_style(self, user_id: int) -> tuple[str, int]:
+    def _get_user_style(
+        self, user_id: int, guild_id: int | None = None
+    ) -> tuple[str, int]:
         if self.voice_cog:
-            return self.voice_cog.get_style(user_id)
+            return self.voice_cog.get_style(user_id, guild_id)
         return ("default_uuid", 0)
 
     async def setup_hook(self):
@@ -95,14 +99,62 @@ class MyBot(commands.Bot):
         await self.add_cog(self.voice_cog)
         logger.info("Successfully loaded ConfigCog and VoiceCog")
 
-        # 3. BumpServer の起動
+        # 3. BumpServer の起動（デフォルト無効）
+        await self._start_bump_server(logger)
+
+    async def _start_bump_server(self, logger: logging.Logger) -> None:
+        """環境変数に基づいて BumpServer を起動する。
+
+        BUMP_SERVER_ENABLED が true/1/yes のときだけ有効。有効でも
+        BUMP_SERVER_SECRET が未設定なら起動せず、エラーログだけ出して
+        bot 自体は通常通り動かす。起動失敗（ポート競合など）でも同様。
+        """
+        enabled = os.getenv("BUMP_SERVER_ENABLED", "").strip().lower() in {
+            "true",
+            "1",
+            "yes",
+        }
+        if not enabled:
+            logger.info("BumpServer is disabled (BUMP_SERVER_ENABLED not set)")
+            return
+
+        secret = os.getenv("BUMP_SERVER_SECRET", "").strip()
+        if not secret:
+            logger.error(
+                "BUMP_SERVER_ENABLED is set but BUMP_SERVER_SECRET is missing; "
+                "BumpServer will not be started"
+            )
+            return
+
+        host = os.getenv("BUMP_SERVER_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        raw_port = os.getenv("BUMP_SERVER_PORT", "50030").strip() or "50030"
+        try:
+            port = int(raw_port)
+            if not 1 <= port <= 65535:
+                raise ValueError(f"port out of range: {port}")
+        except ValueError:
+            logger.error(
+                f"Invalid BUMP_SERVER_PORT={raw_port!r}; "
+                "BumpServer will not be started"
+            )
+            return
+
         self.bump_server = BumpServer(
             bot=self,
             enqueue_func=self.audio_engine.enqueue,
             is_vc_connected_func=lambda g_id: self._get_voice_client(g_id) is not None,
-            port=50030,
+            host=host,
+            port=port,
+            secret=secret,
         )
-        await self.bump_server.start()
+        try:
+            started = await self.bump_server.start()
+        except Exception:
+            logger.exception("Failed to start BumpServer; continuing without it")
+            self.bump_server = None
+            return
+        if not started:
+            self.bump_server = None
 
     async def on_ready(self):
         logger = self.logger.getChild("on_ready")
@@ -115,7 +167,13 @@ class MyBot(commands.Bot):
 
     async def close(self):
         logger = self.logger.getChild("on_close")
-        # リソースの破棄処理
+        # リソースの破棄処理。まず BumpServer の受付を止め、次に再生を止める。
+        if getattr(self, "bump_server", None) is not None:
+            try:
+                await self.bump_server.stop()
+            except Exception:
+                logger.exception("Failed to stop BumpServer cleanly")
+            self.bump_server = None
         if hasattr(self, "audio_engine"):
             self.audio_engine.stop()
         if hasattr(self, "config_store"):

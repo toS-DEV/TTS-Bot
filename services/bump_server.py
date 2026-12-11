@@ -1,4 +1,11 @@
 # aiohttp による Bump 通知受信サーバー
+#
+# セキュリティ方針:
+# - デフォルトでは起動しない（有効化は bot.py 側の環境変数で判断）。
+# - ルートは汎用パス /bump。認証はパス文字列の秘匿ではなく、
+#   X-Bump-Secret ヘッダーを hmac.compare_digest で照合する。
+# - シークレット未設定では start() しても待ち受けを開始しない。
+import hmac
 import logging
 import os
 import random
@@ -11,8 +18,11 @@ from aiohttp import web
 
 from services.audio_engine import TTSQueueItem
 
+# Bump通知のJSONは小さいので、本文サイズに上限を付ける。
+_MAX_BODY_BYTES = 64 * 1024
 
-class BumpNotificationData(TypedDict):
+
+class BumpNotificationData(TypedDict, total=False):
     guild_id: int | str | None
     message: str | None
 
@@ -23,20 +33,32 @@ class BumpServer:
         bot: discord.Client,
         enqueue_func: Callable[[TTSQueueItem], Awaitable[None]],
         is_vc_connected_func: Callable[[int], bool],
-        host: str = "0.0.0.0",
+        host: str = "127.0.0.1",
         port: int = 50030,
+        secret: str | None = None,
+        logger: logging.Logger | None = None,
     ):
         self.bot = bot
         self.enqueue_func = enqueue_func
         self.is_vc_connected_func = is_vc_connected_func
         self.host = host
         self.port = port
-        self.logger = logging.getLogger("bot.bump_server")
-        self.app = web.Application()
+        self._secret = secret or ""
+        self.logger = logger or logging.getLogger("bot.bump_server")
+        self.app = web.Application(client_max_size=_MAX_BODY_BYTES)
         self.runner: web.AppRunner | None = None
 
-        # ルーティング設定
-        self.app.router.add_post("/bot_tts_gttegldxdzmyrohd", self.handle_bump_notification)
+        self.app.router.add_post("/bump", self.handle_bump_notification)
+
+    def _is_authorized(self, request: web.Request) -> bool:
+        """X-Bump-Secret ヘッダーを定数時間比較で照合する。"""
+        if not self._secret:
+            return False
+        provided = request.headers.get("X-Bump-Secret", "")
+        # compare_digest は非ASCII文字列で例外になるため bytes で比べる。
+        return hmac.compare_digest(
+            provided.encode("utf-8"), self._secret.encode("utf-8")
+        )
 
     @staticmethod
     def _pick_random_file(base_path: str) -> str | None:
@@ -46,7 +68,10 @@ class BumpServer:
         if os.path.isfile(base_path):
             return base_path
 
-        items = os.listdir(base_path)
+        try:
+            items = os.listdir(base_path)
+        except OSError:
+            return None
         if not items:
             return None
 
@@ -69,17 +94,39 @@ class BumpServer:
         return chosen
 
     async def handle_bump_notification(self, request: web.Request) -> web.Response:
+        # 認証を本文の解析より先に行う。
+        if not self._is_authorized(request):
+            self.logger.warning("Bump notification rejected: unauthorized")
+            return web.Response(text="Unauthorized", status=401)
+
         try:
             body = await request.json()
-            data = cast(BumpNotificationData, body)
-            raw_guild_id = data.get("guild_id")
-            original_message = data.get("message") or ""
+        except ValueError:
+            return web.Response(text="Invalid JSON", status=400)
 
-            if raw_guild_id is None:
-                self.logger.warning("guild_id is missing in request")
-                return web.Response(text="Missing guild_id", status=400)
+        if not isinstance(body, dict):
+            return web.Response(text="Invalid JSON", status=400)
 
+        data = cast(BumpNotificationData, body)
+        raw_guild_id = data.get("guild_id")
+        original_message = data.get("message") or ""
+
+        if raw_guild_id is None:
+            self.logger.warning("guild_id is missing in request")
+            return web.Response(text="Missing guild_id", status=400)
+        if not isinstance(original_message, str):
+            return web.Response(text="Invalid message", status=400)
+
+        try:
             guild_id = int(raw_guild_id)
+        except (TypeError, ValueError):
+            return web.Response(text="Invalid guild_id", status=400)
+
+        try:
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:
+                self.logger.warning(f"Guild {guild_id} not found.")
+                return web.Response(text="Guild not found", status=404)
 
             if not self.is_vc_connected_func(guild_id):
                 return web.Response(text="Accepted but no VC connection", status=202)
@@ -92,11 +139,6 @@ class BumpServer:
             elif "Bumpできます！" in original_message:
                 audio_file = self._pick_random_file("Extra/PleaseBump")
                 log_msg = f"Please Bump sound selected: {audio_file}"
-
-            guild = self.bot.get_guild(guild_id)
-            if guild is None:
-                self.logger.warning(f"Guild {guild_id} not found.")
-                return web.Response(text="Guild not found", status=404)
 
             bot_member = guild.me
             queue_item: TTSQueueItem = {
@@ -112,18 +154,42 @@ class BumpServer:
             self.logger.info(f"✅ {log_msg}")
             return web.Response(text="Success", status=200)
 
-        except Exception as e:
+        except Exception:
+            # 例外の詳細はレスポンスに含めず、ログにだけ残す。
             self.logger.exception("❌ Error processing Bump notification")
-            return web.Response(text=str(e), status=500)
+            return web.Response(text="Internal Server Error", status=500)
 
-    async def start(self) -> None:
+    async def start(self) -> bool:
+        """待ち受けを開始する。開始できたら True。
+
+        シークレット未設定の場合はエラーログを出して開始しない
+        （呼び出し側の bot 自体は落とさない想定）。
+        """
+        if self.runner is not None:
+            return True
+        if not self._secret:
+            self.logger.error(
+                "BumpServer: シークレット未設定のため起動しません"
+                "（BUMP_SERVER_SECRET を設定してください）"
+            )
+            return False
+
         self.runner = web.AppRunner(self.app)
-        await self.runner.setup()
-        site = web.TCPSite(self.runner, self.host, self.port)
-        await site.start()
-        self.logger.info(f"Bump notification HTTP server running on {self.host}:{self.port}")
+        try:
+            await self.runner.setup()
+            site = web.TCPSite(self.runner, self.host, self.port)
+            await site.start()
+        except Exception:
+            await self.runner.cleanup()
+            self.runner = None
+            raise
+        self.logger.info(
+            f"Bump notification HTTP server running on {self.host}:{self.port}"
+        )
+        return True
 
     async def stop(self) -> None:
-        if self.runner:
+        if self.runner is not None:
             await self.runner.cleanup()
+            self.runner = None
             self.logger.info("Bump notification HTTP server stopped")
