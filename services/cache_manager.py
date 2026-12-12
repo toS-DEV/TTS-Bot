@@ -24,9 +24,15 @@ class VoiceCacheManager:
         cache_dir: str | Path = "voice_cache",
         max_size_mb: int = 500,
         logger: logging.Logger | None = None,
+        cleanup_enabled: bool = True,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.max_size_bytes = max_size_mb * 1024 * 1024
+        # 容量上限による古い順削除をこのプロセスが担当するか。
+        # tts-api とキャッシュを共有する場合は、削除担当を API 側に
+        # 一本化するため bot 側では False にする（環境変数
+        # CACHE_CLEANUP_ENABLED=false）。二重に削除すると競合する。
+        self.cleanup_enabled = cleanup_enabled
         self.logger = logger or logging.getLogger("bot.cache_manager")
         # キャッシュディレクトリが存在しなければ作成
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -58,6 +64,8 @@ class VoiceCacheManager:
 
     def clean_cache(self) -> None:
         """キャッシュ全体の容量が上限を超えている場合、古い順に削除"""
+        if not self.cleanup_enabled:
+            return
         # .wav ファイルを対象にする。走査中に消えたファイルは無視する。
         entries: list[tuple[Path, int, float]] = []
         for path in self.cache_dir.glob("*.wav"):

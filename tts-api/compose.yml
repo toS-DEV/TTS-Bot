@@ -20,7 +20,7 @@ services:
       PORT: "50033"
       COEIROINK_BASE_URL: "http://host.docker.internal:50032"
       CACHE_DIR: "/data/cache"
-      CACHE_MAX_MB: "${CACHE_MAX_MB:-500}"
+      CACHE_MAX_MB: "${CACHE_MAX_MB:-1024}"
       MAX_TEXT_LENGTH: "${MAX_TEXT_LENGTH:-200}"
       # 公開Webアプリのオリジンをカンマ区切りで。未設定だと CORS 無効。
       # 例: CORS_ORIGINS=https://example.com,https://app.example.com
@@ -36,8 +36,29 @@ services:
       # 許可文字セット制限（任意）。設定時は正規化後テキストの全文字が
       # この集合に含まれる場合のみ合成する。
       ALLOWED_CHARACTERS: "${ALLOWED_CHARACTERS:-}"
+      # 公開を許可する話者 UUID（カンマ区切り）。未設定なら
+      # models/voice_style.py の話者（現在1話者）のみ。表情は
+      # エンジンから動的取得するので追加は自動反映される。
+      ALLOWED_SPEAKER_UUIDS: "${ALLOWED_SPEAKER_UUIDS:-}"
+      # Turnstile（悪用対策）。SECRET 設定時は /v1/synthesize に
+      # セッション必須。SITE_KEY は /v1/config で公開される。
+      TURNSTILE_SECRET: "${TURNSTILE_SECRET:-}"
+      TURNSTILE_SITE_KEY: "${TURNSTILE_SITE_KEY:-}"
+      SESSION_SECRET: "${SESSION_SECRET:-}"
+      # 管理者設定（Cloudflare Access）。両方設定時のみ
+      # PUT /v1/admin/config が有効になる。
+      CF_ACCESS_TEAM_DOMAIN: "${CF_ACCESS_TEAM_DOMAIN:-}"
+      CF_ACCESS_AUD: "${CF_ACCESS_AUD:-}"
+      SITE_CONFIG_PATH: "/data/config/site-config.json"
     volumes:
-      - tts-cache:/data/cache
+      # bot 本体の voice_cache を共有マウントする（キャッシュ共有）。
+      # 既定はリポジトリルート直下の voice_cache（bot をリポジトリ
+      # ルートで動かす想定）。bot の配置が違う場合は .env で
+      # VOICE_CACHE_HOST_DIR に実パス（例: /home/wamom/SimpleTTSBot/voice_cache）
+      # を設定すること。権限の注意は README 参照。
+      - "${VOICE_CACHE_HOST_DIR:-../voice_cache}:/data/cache"
+      # 管理者設定（site-config.json）の永続化用
+      - tts-config:/data/config
     read_only: true
     tmpfs:
       - /tmp
@@ -52,4 +73,4 @@ services:
         max-file: "3"
 
 volumes:
-  tts-cache:
+  tts-config:

@@ -30,7 +30,19 @@ class MyBot(commands.Bot):
         self._setup_logger()
 
         # 共通マネージャー・サービスの初期化
-        self.cache_manager = VoiceCacheManager(max_size_mb=2048)
+        # キャッシュ削除の担当: 既定は従来通り bot 側（tts-api 未導入の
+        # 環境でキャッシュが無制限に増えないようにするため）。
+        # tts-api と voice_cache を共有し始めたら、削除担当を API 側に
+        # 一本化するため .env で CACHE_CLEANUP_ENABLED=false にすること。
+        cleanup_enabled = os.getenv("CACHE_CLEANUP_ENABLED", "true").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self.cache_manager = VoiceCacheManager(
+            max_size_mb=2048, cleanup_enabled=cleanup_enabled
+        )
         self.config_store = ConfigStore(logger=self.logger)
         self.dict_manager = DictionaryManager()
         self.user_dict_manager = UserDictionaryManager()

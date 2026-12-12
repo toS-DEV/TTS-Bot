@@ -7,7 +7,10 @@
     cd tts-api && python -m unittest test_tts_api
 """
 import asyncio
+import base64
+import json
 import sys
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -54,6 +57,12 @@ class TtsApiTestCase(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def make_client(self, **config_kwargs: object) -> TestClient:
+        fetch_speakers = config_kwargs.pop("fetch_speakers", None)
+        turnstile_verify = config_kwargs.pop("turnstile_verify", None)
+        fetch_jwks = config_kwargs.pop("fetch_jwks", None)
+        config_kwargs.setdefault(
+            "site_config_path", str(Path(self.tmp.name) / "site-config.json")
+        )
         config = tts_api.Config(
             cache_dir=self.tmp.name,
             global_rate_limit_miss_per_minute=0,
@@ -63,6 +72,9 @@ class TtsApiTestCase(unittest.IsolatedAsyncioTestCase):
             config,
             synthesize=self.engine.synthesize,
             engine_health=self.engine.health,
+            fetch_speakers=fetch_speakers,  # type: ignore[arg-type]
+            turnstile_verify=turnstile_verify,  # type: ignore[arg-type]
+            fetch_jwks=fetch_jwks,  # type: ignore[arg-type]
         )
         self.client = TestClient(TestServer(app))
         await self.client.start_server()
@@ -265,6 +277,237 @@ class TtsApiTestCase(unittest.IsolatedAsyncioTestCase):
             headers={"CF-Connecting-IP": "203.0.113.1"},
         )
         self.assertEqual(resp.status, 429)
+
+    async def test_dynamic_styles_and_speaker_allowlist(self) -> None:
+        # エンジンには許可話者（表情が1つ増えている）と別話者がいる想定。
+        # 別話者は公開されず、増えた表情は自動で使える。
+        allowed_uuid, _style_id = Models.get_default_style()
+
+        async def fetch_speakers() -> object:
+            return [
+                {
+                    "speakerName": "Wamom",
+                    "speakerUuid": allowed_uuid,
+                    "styles": [
+                        {"styleName": "V5", "styleId": 129974237},
+                        {"styleName": "あたらしい表情", "styleId": 424242},
+                    ],
+                },
+                {
+                    "speakerName": "Other",
+                    "speakerUuid": "11111111-1111-1111-1111-111111111111",
+                    "styles": [{"styleName": "x", "styleId": 777}],
+                },
+            ]
+
+        client = await self.make_client(fetch_speakers=fetch_speakers)
+        resp = await client.get("/v1/speakers")
+        data = await resp.json()
+        self.assertEqual(len(data["speakers"]), 1)
+        self.assertEqual(data["speakers"][0]["speaker_uuid"], allowed_uuid)
+        style_ids = [st["style_id"] for st in data["speakers"][0]["styles"]]
+        self.assertIn(424242, style_ids)
+
+        # 増えた表情で合成できる
+        resp = await client.post(
+            "/v1/synthesize", json={"text": "あ", "style_id": 424242}
+        )
+        self.assertEqual(resp.status, 200)
+        # 別話者は使えない
+        resp = await client.post(
+            "/v1/synthesize",
+            json={
+                "text": "あ",
+                "speaker_uuid": "11111111-1111-1111-1111-111111111111",
+            },
+        )
+        self.assertEqual(resp.status, 400)
+        resp = await client.post(
+            "/v1/synthesize", json={"text": "あ", "style_id": 777}
+        )
+        self.assertEqual(resp.status, 400)
+
+    async def test_turnstile_session_required(self) -> None:
+        async def verify(token: str, ip: str) -> bool:
+            return token == "good-token"
+
+        client = await self.make_client(
+            turnstile_secret="test-secret",
+            session_secret="session-secret",
+            turnstile_verify=verify,
+        )
+        # セッションなしでは合成できない
+        resp = await client.post("/v1/synthesize", json={"text": "あ"})
+        self.assertEqual(resp.status, 401)
+        # 不正な Turnstile トークンでは発行されない
+        resp = await client.post(
+            "/v1/session", json={"turnstile_token": "bad-token"}
+        )
+        self.assertEqual(resp.status, 403)
+        # 正しいトークンでセッション発行→合成できる
+        resp = await client.post(
+            "/v1/session", json={"turnstile_token": "good-token"}
+        )
+        self.assertEqual(resp.status, 200)
+        session_token = (await resp.json())["session_token"]
+        resp = await client.post(
+            "/v1/synthesize",
+            json={"text": "あ"},
+            headers={"Authorization": f"Bearer {session_token}"},
+        )
+        self.assertEqual(resp.status, 200)
+        # 改竄トークンは拒否
+        resp = await client.post(
+            "/v1/synthesize",
+            json={"text": "い"},
+            headers={"Authorization": f"Bearer {session_token}x"},
+        )
+        self.assertEqual(resp.status, 401)
+
+    async def test_session_not_required_when_turnstile_unset(self) -> None:
+        client = await self.make_client()
+        resp = await client.post("/v1/session", json={})
+        self.assertEqual(resp.status, 200)
+        self.assertFalse((await resp.json())["turnstile_required"])
+        resp = await client.post("/v1/synthesize", json={"text": "あ"})
+        self.assertEqual(resp.status, 200)
+
+    async def test_public_config_and_admin_disabled(self) -> None:
+        client = await self.make_client(
+            turnstile_site_key="site-key-1",
+        )
+        resp = await client.get("/v1/config")
+        self.assertEqual(resp.status, 200)
+        data = await resp.json()
+        self.assertEqual(data["turnstile_site_key"], "site-key-1")
+        self.assertEqual(data["sample_text"], "吾輩は猫である、名前はまだない")
+        self.assertFalse(data["admin_enabled"])
+        # Access 未設定時は管理エンドポイント無効
+        resp = await client.put(
+            "/v1/admin/config", json={"sample_text": "x"}
+        )
+        self.assertEqual(resp.status, 503)
+
+    async def test_admin_config_with_access_jwt(self) -> None:
+        try:
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import padding, rsa
+        except ImportError:
+            self.skipTest("cryptography が無い環境では JWT テストを省略")
+
+        private_key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        numbers = private_key.public_key().public_numbers()
+
+        def b64url(data: bytes) -> str:
+            return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+        def int_b64url(value: int) -> str:
+            return b64url(value.to_bytes((value.bit_length() + 7) // 8, "big"))
+
+        jwks = {
+            "keys": [
+                {
+                    "kid": "test-key",
+                    "kty": "RSA",
+                    "n": int_b64url(numbers.n),
+                    "e": int_b64url(numbers.e),
+                }
+            ]
+        }
+
+        async def fetch_jwks() -> dict:
+            return jwks
+
+        def make_jwt(aud: str = "test-aud", exp_offset: int = 600) -> str:
+            header = {"alg": "RS256", "kid": "test-key", "typ": "JWT"}
+            payload = {
+                "iss": "https://testteam.cloudflareaccess.com",
+                "aud": [aud],
+                "exp": int(time.time()) + exp_offset,
+                "email": "admin@example.com",
+            }
+            signing_input = (
+                b64url(json.dumps(header).encode())
+                + "."
+                + b64url(json.dumps(payload).encode())
+            )
+            signature = private_key.sign(
+                signing_input.encode(),
+                padding.PKCS1v15(),
+                hashes.SHA256(),
+            )
+            return signing_input + "." + b64url(signature)
+
+        client = await self.make_client(
+            cf_access_team_domain="testteam",
+            cf_access_aud="test-aud",
+            fetch_jwks=fetch_jwks,
+        )
+        # JWT なし・不正 aud・期限切れは拒否
+        resp = await client.put(
+            "/v1/admin/config", json={"sample_text": "x"}
+        )
+        self.assertEqual(resp.status, 401)
+        resp = await client.put(
+            "/v1/admin/config",
+            json={"sample_text": "x"},
+            headers={"Cf-Access-Jwt-Assertion": make_jwt(aud="wrong")},
+        )
+        self.assertEqual(resp.status, 401)
+        resp = await client.put(
+            "/v1/admin/config",
+            json={"sample_text": "x"},
+            headers={
+                "Cf-Access-Jwt-Assertion": make_jwt(exp_offset=-10)
+            },
+        )
+        self.assertEqual(resp.status, 401)
+        # 正しい JWT で更新でき、公開設定に反映・永続化される
+        resp = await client.put(
+            "/v1/admin/config",
+            json={
+                "sample_text": "新しいサンプル",
+                "turnstile_site_key": "new-site-key",
+            },
+            headers={"Cf-Access-Jwt-Assertion": make_jwt()},
+        )
+        self.assertEqual(resp.status, 200)
+        resp = await client.get("/v1/config")
+        data = await resp.json()
+        self.assertEqual(data["sample_text"], "新しいサンプル")
+        self.assertEqual(data["turnstile_site_key"], "new-site-key")
+        saved = json.loads(
+            (Path(self.tmp.name) / "site-config.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(saved["sample_text"], "新しいサンプル")
+        # 未知キーは拒否
+        resp = await client.put(
+            "/v1/admin/config",
+            json={"unknown": "x"},
+            headers={"Cf-Access-Jwt-Assertion": make_jwt()},
+        )
+        self.assertEqual(resp.status, 400)
+
+    def test_cache_cleanup_can_be_disabled(self) -> None:
+        cache_dir = Path(self.tmp.name)
+        wav = cache_dir / "dummy.wav"
+        wav.write_bytes(b"x" * 2048)
+        # 無効時は上限超過でも削除しない（削除担当は API 側）
+        manager = VoiceCacheManager(
+            cache_dir=cache_dir, max_size_mb=0, cleanup_enabled=False
+        )
+        manager.clean_cache()
+        self.assertTrue(wav.exists())
+        # 有効時は従来通り削除する
+        manager = VoiceCacheManager(
+            cache_dir=cache_dir, max_size_mb=0, cleanup_enabled=True
+        )
+        manager.clean_cache()
+        self.assertFalse(wav.exists())
 
 
 if __name__ == "__main__":

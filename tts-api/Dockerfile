@@ -16,7 +16,7 @@ RUN pip install --no-cache-dir -r /app/tts-api/requirements.txt
 # 非rootユーザー。キャッシュ用ディレクトリはこのユーザーの所有にしておく
 # （名前付きボリュームの初回初期化で所有権が引き継がれる）。
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin ttsapi \
-    && mkdir -p /data/cache \
+    && mkdir -p /data/cache /data/config \
     && chown -R 10001:10001 /data
 
 # bot 本体と共有するモジュールだけをコピーする（コード重複を避ける）
