@@ -24,7 +24,13 @@ TTS-Bot の音声生成（COEIROINK 連携）とキャッシュ管理を切り�
 
 - `text`（必須）: 読み上げるテキスト。既定で 200 文字まで
 - `speaker_uuid` / `style_id`（任意）: 省略時はデフォルト話者。
-  `models/voice_style.py` の許可リスト外は 400
+  話者は許可リスト（`ALLOWED_SPEAKER_UUIDS`、未設定時は
+  `models/voice_style.py` の話者＝現在1話者）で固定され、
+  エンジンに別話者を追加しても設定を変えない限り使えない。
+  一方、許可話者の表情（style）はエンジンから動的取得するので、
+  表情の追加は設定変更なしで反映される。許可外は 400
+- `TURNSTILE_SECRET` 設定時はセッション必須（下記 `/v1/session`）。
+  `Authorization: Bearer <session_token>` で送る
 - `speed_scale`（任意）: 0.5〜2.0、既定 1.0。速度ごとに別キャッシュ
 
 レスポンスは `audio/wav`。`X-Cache: HIT`（キャッシュ）/
@@ -33,8 +39,40 @@ TTS-Bot の音声生成（COEIROINK 連携）とキャッシュ管理を切り�
 
 ### `GET /v1/speakers`
 
-利用可能な話者・スタイル一覧とデフォルト。この一覧がそのまま
-許可リストになる。
+利用可能な話者・表情一覧とデフォルト。話者は許可リストで固定、
+表情はエンジンの話者一覧から動的取得する（60秒キャッシュ。
+エンジン不達時は `models/voice_style.py` の固定定義に
+フォールバックする）。
+
+### `POST /v1/session`
+
+Turnstile トークンを検証して短命セッショントークン
+（HMAC 署名、既定30分）を発行する。
+
+```json
+{ "turnstile_token": "..." }
+```
+
+`TURNSTILE_SECRET` 未設定時はセッション不要で
+`{"turnstile_required": false, ...}` を返す（開発用）。
+設定時は `/v1/synthesize`（キャッシュヒット含む）で
+セッションが必須になる。
+
+### `GET /v1/config`
+
+公開設定。`turnstile_site_key`、`sample_text`、
+`turnstile_required`、`admin_enabled` を返す。
+サイト側はここから Turnstile サイトキーとサンプル文を取得する。
+
+### `PUT /v1/admin/config`
+
+管理者設定（`turnstile_site_key` / `sample_text`）の更新。
+Cloudflare Access の `Cf-Access-Jwt-Assertion` ヘッダーを
+チームの JWKS で検証する（RS256、aud/iss/exp 確認）。
+`CF_ACCESS_TEAM_DOMAIN` と `CF_ACCESS_AUD` の両方が
+設定されている場合のみ有効で、未設定時は 503。
+設定はボリューム上の JSON（`SITE_CONFIG_PATH`）に永続化される。
+Access アプリ側で管理者だけに許可しておくこと。
 
 ### `GET /healthz`
 
@@ -72,23 +110,46 @@ curl http://127.0.0.1:50033/healthz
 ホスト側バインドは `127.0.0.1:50033` のみ。直接インターネットへ
 は公開しない。
 
+### bot とのキャッシュ共有
+
+compose は bot 本体の `voice_cache` を `/data/cache` に
+バインドマウントし、bot と Web で同一キャッシュを共有する。
+既定パスはリポジトリルート直下の `voice_cache`
+（bot をリポジトリルートで動かす想定）。bot の配置が違う場合は
+`.env` の `VOICE_CACHE_HOST_DIR` に実パスを設定する
+（例: `/home/wamom/SimpleTTSBot/voice_cache`）。
+
+- 容量上限は既定 1GB（`CACHE_MAX_MB`）。古い順削除は
+  **API 側だけ**が担当する。共有開始時は bot 側の `.env` に
+  `CACHE_CLEANUP_ENABLED=false` を設定して bot 側の削除を
+  無効化すること（二重削除の競合回避）。bot 側の既定は
+  従来通り有効（tts-api 未導入の環境でキャッシュが無制限に
+  増えないようにするため）なので、設定し忘れると両方が削除する。
+- 書き込みは bot・API とも tmp ファイル→rename の原子書き込み
+  なので、同時書き込みで壊れた WAV は残らない。
+- bot は合成前に辞書を適用するため、辞書に当たる文は
+  Web 側（辞書なし）とキャッシュキーが一致せず別エントリになる。
+
 ### rootless Docker とボリューム権限
 
-コンテナは非 root（UID 10001）で動く。キャッシュは名前付き
-ボリューム `tts-cache` に入り、イメージ内の `/data/cache`
-（10001 所有）の所有権が初回初期化時に引き継がれるため、
-rootless Docker でもそのまま書ける想定。
+コンテナは非 root（UID 10001）で動く。管理者設定用の
+名前付きボリューム `tts-config` はイメージ内の `/data/config`
+（10001 所有）の所有権が初回初期化時に引き継がれる。
 
-もし権限エラーでキャッシュに書けない場合は、一度だけ root で
-所有権を直す（キャッシュは消えない）:
+一方、キャッシュのバインドマウント先（bot の `voice_cache`）は
+ホスト側の所有者・権限がそのまま見える。rootless Docker では
+コンテナ内 UID 10001 はホスト側の subuid 範囲にマップされるため、
+そのままでは書けないことが多い。対処の例:
 
-```sh
-docker compose run --rm --user 0 tts-api chown -R 10001:10001 /data/cache
-```
+- ホスト側ディレクトリに、コンテナ内 UID 10001 に対応する
+  ホスト UID への書き込み権限を ACL で付ける
+  （`setfacl`。対応 UID は `/etc/subuid` から計算する）
+- または compose の `user:` を bot の実行 UID に合わせて
+  上書きする（その場合 `/data/config` ボリュームの所有権も
+  合わせること）
 
-バインドマウントに変える場合は、ホスト側ディレクトリが
-コンテナ内 UID 10001（rootless では subuid にマップされる）から
-書けるよう権限調整が要るため、名前付きボリュームを推奨。
+権限が合っていないと合成結果の保存に失敗するので、
+初回起動時にキャッシュミスの合成が通ることを必ず確認すること。
 
 ## 公開（Cloudflare Tunnel）
 
@@ -113,7 +174,7 @@ docker compose run --rm --user 0 tts-api chown -R 10001:10001 /data/cache
 | `HOST` / `PORT` | `0.0.0.0` / `50033` | 待受アドレス・ポート |
 | `COEIROINK_BASE_URL` | `http://127.0.0.1:50032` | エンジンのベースURL（compose では `host.docker.internal`） |
 | `CACHE_DIR` | `voice_cache` | キャッシュ保存先（compose では `/data/cache`） |
-| `CACHE_MAX_MB` | `500` | キャッシュ容量上限。超過分は古い順に削除 |
+| `CACHE_MAX_MB` | `1024` | キャッシュ容量上限（MB）。超過分は古い順に削除（API 側担当） |
 | `MAX_TEXT_LENGTH` | `200` | テキスト長上限（文字数） |
 | `MAX_BODY_BYTES` | `16384` | リクエストボディ上限 |
 | `CORS_ORIGINS` | （空） | CORS 許可オリジン（カンマ区切り）。空なら CORS 無効。`*` は全許可（非推奨） |
@@ -125,6 +186,22 @@ docker compose run --rm --user 0 tts-api chown -R 10001:10001 /data/cache
 | `SYNTHESIS_QUEUE_MAX` | `8` | 合成待ちキューの上限。超過は 503 |
 | `ENGINE_TIMEOUT_SECONDS` | `30` | エンジンへのタイムアウト |
 | `ALLOWED_CHARACTERS` | （空） | 設定時、正規化後テキストの全文字がこの集合内の場合のみ合成 |
+| `ALLOWED_SPEAKER_UUIDS` | （空） | 公開を許可する話者 UUID（カンマ区切り）。空なら現在の1話者のみ |
+| `TURNSTILE_SECRET` | （空） | 設定時、合成にセッション必須になる |
+| `TURNSTILE_SITE_KEY` | （空） | `/v1/config` で公開されるサイトキー（管理者設定で上書き可） |
+| `SESSION_SECRET` | （空） | セッション署名鍵。空なら `TURNSTILE_SECRET` から導出 |
+| `SESSION_TTL_SECONDS` | `1800` | セッション有効期間（秒） |
+| `CF_ACCESS_TEAM_DOMAIN` | （空） | Cloudflare Access のチーム名かドメイン。管理者設定に必須 |
+| `CF_ACCESS_AUD` | （空） | Access アプリの Audience タグ。管理者設定に必須 |
+| `SITE_CONFIG_PATH` | `site-config.json` | 管理者設定の永続化先（compose では `/data/config/site-config.json`） |
+| `SAMPLE_TEXT` | `吾輩は猫である、名前はまだない` | サンプル試聴文（管理者設定で上書き可） |
+| `VOICE_CACHE_HOST_DIR` | `../voice_cache` | compose 用。bot の `voice_cache` のホスト側パス |
+
+bot 本体側の環境変数:
+
+| 変数 | 既定値 | 説明 |
+| --- | --- | --- |
+| `CACHE_CLEANUP_ENABLED` | `true` | bot 側のキャッシュ削除。tts-api と共有する場合は `false` にして削除担当を API 側に一本化する。既定が有効なのは、tts-api 未導入の環境でキャッシュが無制限に増えるのを防ぐため |
 
 ## 濫用対策と限界
 
@@ -134,7 +211,8 @@ docker compose run --rm --user 0 tts-api chown -R 10001:10001 /data/cache
 - IP 単位レート制限（新規合成は厳しく、キャッシュヒットは緩く）
   ＋全体の新規合成上限。超過は 429 + `Retry-After`
 - テキスト長上限、制御文字拒否、ボディサイズ上限
-- 話者・style は `models/voice_style.py` の許可リストのみ
+- 話者は許可リスト固定（表情のみ動的取得）
+- `TURNSTILE_SECRET` 設定時は Turnstile 検証済みセッション必須
 - 合成の同時実行数制限と待ちキュー上限。同一テキストの同時
   リクエストは 1 回の合成に集約（キャッシュスタンピード防止）
 - キャッシュ容量上限（古い順削除）でディスクを圧迫させない
@@ -164,11 +242,14 @@ python -m unittest tts-api/test_tts_api.py
 ```
 
 キャッシュヒット/ミス、bot 本体とのキャッシュキー互換、
-レート制限、文字数上限、話者拒否、CORS、同時リクエスト集約、
-`TRUST_PROXY` 時の IP 判定を検証する。
+レート制限、文字数上限、話者拒否、表情の動的取得、CORS、
+同時リクエスト集約、`TRUST_PROXY` 時の IP 判定、Turnstile
+セッション、公開設定・管理者設定（Access JWT 検証含む。
+`cryptography` がある環境のみ）、キャッシュ削除の無効化を
+検証する。
 
 ## 将来フェーズ
 
-bot 本体がこの API 経由で合成するよう移行すれば、bot と
-Web アプリでキャッシュを共有できる。今回は API の新設のみで、
-bot 本体は変更していない。
+bot 本体がこの API 経由で合成するよう移行すれば、合成経路も
+一本化できる。現時点ではキャッシュ共有のみで、合成は
+bot・API がそれぞれエンジンを叩く。
