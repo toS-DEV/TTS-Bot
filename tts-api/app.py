@@ -7,7 +7,11 @@ TTS-Bot の音声生成（COEIROINK連携）とキャッシュ管理を切り出
 エンドポイント:
     POST /v1/synthesize  {text, speaker_uuid?, style_id?, speed_scale?}
                          -> audio/wav（X-Cache: HIT/MISS）
-    GET  /v1/speakers    利用可能な話者・スタイル一覧（許可リスト）
+    GET  /v1/speakers    利用可能な話者・表情一覧（話者は許可リスト固定、
+                         表情はエンジンから動的取得）
+    POST /v1/session     Turnstile トークンを検証し短命セッションを発行
+    GET  /v1/config      公開設定（Turnstile サイトキー、サンプル文など）
+    PUT  /v1/admin/config 管理者設定の更新（Cloudflare Access JWT 必須）
     GET  /healthz        APIとCOEIROINKエンジンの到達性
 
 公開前提の守り（詳細は README.md）:
@@ -25,7 +29,9 @@ speed_scale が 1.0 以外のときだけキー材料に速度を追加する。
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -81,7 +87,29 @@ class Config:
     port: int = 50033
     coeiroink_base_url: str = "http://127.0.0.1:50032"
     cache_dir: str = "voice_cache"
-    cache_max_mb: int = 500
+    # bot と共有するキャッシュの容量上限。削除は API 側だけが担当する
+    # （bot 側は CACHE_CLEANUP_ENABLED=false で無効化する想定）。
+    cache_max_mb: int = 1024
+    # 公開を許可する話者 UUID（カンマ区切り環境変数 ALLOWED_SPEAKER_UUIDS）。
+    # 空なら models/voice_style.py の話者（現在は1話者）だけを許可する。
+    # エンジンに別話者を追加しても、この設定を変えない限り使えない。
+    # 一方、許可話者の表情（style）はエンジンから動的取得するので、
+    # 表情の追加は設定変更なしで反映される。
+    allowed_speaker_uuids: tuple[str, ...] = ()
+    speakers_cache_seconds: float = 60.0
+    # Turnstile（悪用対策）。TURNSTILE_SECRET 設定時のみ /v1/synthesize で
+    # セッショントークンを要求する。未設定時は従来通り（開発用）。
+    turnstile_secret: str = ""
+    turnstile_site_key: str = ""
+    # セッショントークンの HMAC 秘密鍵。未設定時は TURNSTILE_SECRET から導出する。
+    session_secret: str = ""
+    session_ttl_seconds: int = 1800
+    # 管理者設定（Cloudflare Access）。両方設定時のみ PUT /v1/admin/config 有効。
+    cf_access_team_domain: str = ""
+    cf_access_aud: str = ""
+    # 管理者設定の永続化先（ボリューム上の JSON）。
+    site_config_path: str = "site-config.json"
+    sample_text: str = "吾輩は猫である、名前はまだない"
     max_text_length: int = 200
     max_body_bytes: int = 16 * 1024
     cors_origins: tuple[str, ...] = ()
@@ -113,7 +141,7 @@ class Config:
                 or "http://127.0.0.1:50032"
             ),
             cache_dir=os.getenv("CACHE_DIR", "voice_cache"),
-            cache_max_mb=max(1, _env_int("CACHE_MAX_MB", 500)),
+            cache_max_mb=max(1, _env_int("CACHE_MAX_MB", 1024)),
             max_text_length=max(1, _env_int("MAX_TEXT_LENGTH", 200)),
             max_body_bytes=max(1024, _env_int("MAX_BODY_BYTES", 16 * 1024)),
             cors_origins=cors,
@@ -133,6 +161,21 @@ class Config:
                 1.0, float(_env_int("ENGINE_TIMEOUT_SECONDS", 30))
             ),
             allowed_characters=os.getenv("ALLOWED_CHARACTERS", ""),
+            allowed_speaker_uuids=tuple(
+                uuid.strip()
+                for uuid in os.getenv("ALLOWED_SPEAKER_UUIDS", "").split(",")
+                if uuid.strip()
+            ),
+            turnstile_secret=os.getenv("TURNSTILE_SECRET", "").strip(),
+            turnstile_site_key=os.getenv("TURNSTILE_SITE_KEY", "").strip(),
+            session_secret=os.getenv("SESSION_SECRET", "").strip(),
+            session_ttl_seconds=max(60, _env_int("SESSION_TTL_SECONDS", 1800)),
+            cf_access_team_domain=os.getenv("CF_ACCESS_TEAM_DOMAIN", "").strip(),
+            cf_access_aud=os.getenv("CF_ACCESS_AUD", "").strip(),
+            site_config_path=os.getenv("SITE_CONFIG_PATH", "site-config.json"),
+            sample_text=os.getenv(
+                "SAMPLE_TEXT", "吾輩は猫である、名前はまだない"
+            ),
         )
 
 
@@ -178,6 +221,9 @@ class ApiState:
     inflight: dict[str, asyncio.Task[Path]] = field(default_factory=dict)
     pending_synthesis: int = 0
     session: ClientSession | None = None
+    speakers_cache: tuple[float, list[dict[str, object]]] | None = None
+    jwks_cache: tuple[float, dict[str, object]] | None = None
+    site_config: dict[str, str] = field(default_factory=dict)
 
 
 # 合成関数: (正規化済みテキスト, speaker_uuid, style_id, speed) -> WAV bytes
@@ -185,9 +231,19 @@ SynthesizeFn = Callable[[str, str, int, float], Awaitable[bytes]]
 # エンジン到達性: () -> (到達可能か, 詳細文字列)
 EngineHealthFn = Callable[[], Awaitable[tuple[bool, str]]]
 
+# エンジン話者一覧の取得: () -> エンジン応答 JSON（生データ）
+SpeakersFn = Callable[[], Awaitable[object]]
+# Turnstile 検証: (トークン, クライアントIP) -> 成功したか
+TurnstileVerifyFn = Callable[[str, str], Awaitable[bool]]
+# Cloudflare Access の JWKS 取得: () -> JWKS JSON
+JwksFn = Callable[[], Awaitable[dict[str, object]]]
+
 STATE_KEY = web.AppKey("state", ApiState)
 SYNTHESIZE_KEY = web.AppKey("synthesize", SynthesizeFn)
 ENGINE_HEALTH_KEY = web.AppKey("engine_health", EngineHealthFn)
+SPEAKERS_KEY = web.AppKey("speakers", SpeakersFn)
+TURNSTILE_VERIFY_KEY = web.AppKey("turnstile_verify", TurnstileVerifyFn)
+JWKS_KEY = web.AppKey("jwks", JwksFn)
 
 
 class ApiError(Exception):
@@ -235,10 +291,112 @@ def client_ip(request: web.Request, trust_proxy: bool) -> str:
     return request.remote or "unknown"
 
 
-def resolve_style(
-    speaker_uuid: object, style_id: object
+def allowed_speaker_uuids(config: Config) -> tuple[str, ...]:
+    """公開を許可する話者 UUID。未設定時は Models の話者（現在1話者）のみ。"""
+    if config.allowed_speaker_uuids:
+        return config.allowed_speaker_uuids
+    return tuple(model.value.uuid for model in Models)
+
+
+def _static_speakers(config: Config) -> list[dict[str, object]]:
+    """エンジン不達時のフォールバック（Models の固定定義）。"""
+    allowed = set(allowed_speaker_uuids(config))
+    return [
+        {
+            "name": model.name,
+            "speaker_uuid": model.value.uuid,
+            "styles": [
+                {"style_id": style.id, "name": style.name}
+                for style in model.value.styles
+            ],
+        }
+        for model in Models
+        if model.value.uuid in allowed
+    ]
+
+
+def _parse_engine_speakers(
+    data: object, config: Config
+) -> list[dict[str, object]] | None:
+    """COEIROINK /v1/speakers 応答を正規化し、許可話者だけに絞る。
+
+    エンジン側のキー名の揺れ（speakerUuid/speaker_uuid、styleId/style_id 等）
+    を吸収する。解釈できなければ None（フォールバックさせる）。
+    """
+    if isinstance(data, dict):
+        raw_list = data.get("speakers")
+    else:
+        raw_list = data
+    if not isinstance(raw_list, list):
+        return None
+    allowed = set(allowed_speaker_uuids(config))
+    static_names = {model.value.uuid: model.name for model in Models}
+    speakers: list[dict[str, object]] = []
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        uuid = entry.get("speakerUuid") or entry.get("speaker_uuid") or entry.get("uuid")
+        if not isinstance(uuid, str) or uuid not in allowed:
+            # 許可外の話者はエンジンに入っていても公開しない
+            continue
+        styles: list[dict[str, object]] = []
+        raw_styles = entry.get("styles")
+        if isinstance(raw_styles, list):
+            for raw_style in raw_styles:
+                if not isinstance(raw_style, dict):
+                    continue
+                style_id = raw_style.get("styleId", raw_style.get("style_id", raw_style.get("id")))
+                if not isinstance(style_id, int) or isinstance(style_id, bool):
+                    continue
+                name = (
+                    raw_style.get("styleName")
+                    or raw_style.get("style_name")
+                    or raw_style.get("name")
+                    or str(style_id)
+                )
+                styles.append({"style_id": style_id, "name": str(name)})
+        if not styles:
+            continue
+        name = entry.get("speakerName") or entry.get("name") or static_names.get(uuid, uuid)
+        speakers.append(
+            {"name": str(name), "speaker_uuid": uuid, "styles": styles}
+        )
+    return speakers or None
+
+
+async def get_speakers(
+    state: ApiState, fetch_speakers: SpeakersFn
+) -> list[dict[str, object]]:
+    """許可話者とその表情一覧。表情はエンジンから動的取得（短時間キャッシュ）。"""
+    now = time.monotonic()
+    if state.speakers_cache is not None:
+        cached_at, cached = state.speakers_cache
+        if now - cached_at < state.config.speakers_cache_seconds:
+            return cached
+    speakers: list[dict[str, object]] | None = None
+    try:
+        speakers = _parse_engine_speakers(await fetch_speakers(), state.config)
+    except Exception as error:  # エンジン不達・不正応答はフォールバック
+        logger.warning("エンジン話者一覧の取得に失敗: %s", error)
+    if speakers is None:
+        speakers = _static_speakers(state.config)
+        # フォールバックは短めにキャッシュし、エンジン復旧を早く拾う
+        state.speakers_cache = (
+            now - state.config.speakers_cache_seconds + 10.0,
+            speakers,
+        )
+    else:
+        state.speakers_cache = (now, speakers)
+    return speakers
+
+
+async def resolve_style(
+    state: ApiState,
+    fetch_speakers: SpeakersFn,
+    speaker_uuid: object,
+    style_id: object,
 ) -> tuple[str, int]:
-    """話者・style を Models の許可リストで解決する。許可外は ApiError。"""
+    """話者・表情を解決する。話者は許可リスト固定、表情は動的一覧で検証。"""
     if speaker_uuid is not None and not isinstance(speaker_uuid, str):
         raise ApiError(400, "invalid_speaker", "speaker_uuid は文字列で指定してください")
     if style_id is not None and (
@@ -246,25 +404,206 @@ def resolve_style(
     ):
         raise ApiError(400, "invalid_style", "style_id は整数で指定してください")
 
+    speakers = await get_speakers(state, fetch_speakers)
+    if not speakers:
+        raise ApiError(503, "no_speaker", "利用可能な話者がありません")
+
     if speaker_uuid is None and style_id is None:
-        return Models.get_default_style()
+        first = speakers[0]
+        return str(first["speaker_uuid"]), int(first["styles"][0]["style_id"])  # type: ignore[index]
 
     if style_id is not None:
-        found = Models.get_style_by_id(style_id)
-        if found is None:
-            raise ApiError(400, "unknown_style", "許可されていない style_id です")
-        uuid, _style, _name = found
-        if speaker_uuid is not None and speaker_uuid != uuid:
-            raise ApiError(
-                400, "style_mismatch", "speaker_uuid と style_id の組み合わせが不正です"
-            )
-        return uuid, style_id
+        for speaker in speakers:
+            for style in speaker["styles"]:  # type: ignore[union-attr]
+                if style["style_id"] == style_id:
+                    if speaker_uuid is not None and speaker_uuid != speaker["speaker_uuid"]:
+                        raise ApiError(
+                            400,
+                            "style_mismatch",
+                            "speaker_uuid と style_id の組み合わせが不正です",
+                        )
+                    return str(speaker["speaker_uuid"]), style_id
+        raise ApiError(400, "unknown_style", "許可されていない style_id です")
 
-    # speaker_uuid のみ: その話者の最初のスタイル
-    for model in Models:
-        if model.value.uuid == speaker_uuid:
-            return speaker_uuid, model.value.styles[0].id
+    for speaker in speakers:
+        if speaker["speaker_uuid"] == speaker_uuid:
+            return str(speaker_uuid), int(speaker["styles"][0]["style_id"])  # type: ignore[index]
     raise ApiError(400, "unknown_speaker", "許可されていない speaker_uuid です")
+
+
+# --- セッショントークン（Turnstile 検証後に発行する短命トークン） ---
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _session_key(config: Config) -> bytes:
+    if config.session_secret:
+        return config.session_secret.encode("utf-8")
+    # SESSION_SECRET 未設定時は Turnstile シークレットから用途分離して導出
+    return hashlib.sha256(
+        b"tts-api-session:" + config.turnstile_secret.encode("utf-8")
+    ).digest()
+
+
+def issue_session_token(config: Config, now: float | None = None) -> str:
+    issued = int(time.time() if now is None else now)
+    payload = {"iat": issued, "exp": issued + config.session_ttl_seconds}
+    payload_b64 = _b64url_encode(
+        json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    )
+    signature = hmac.new(
+        _session_key(config), payload_b64.encode("ascii"), hashlib.sha256
+    ).digest()
+    return f"{payload_b64}.{_b64url_encode(signature)}"
+
+
+def verify_session_token(
+    config: Config, token: str, now: float | None = None
+) -> bool:
+    try:
+        payload_b64, signature_b64 = token.split(".", 1)
+        expected = hmac.new(
+            _session_key(config), payload_b64.encode("ascii"), hashlib.sha256
+        ).digest()
+        if not hmac.compare_digest(expected, _b64url_decode(signature_b64)):
+            return False
+        payload = json.loads(_b64url_decode(payload_b64))
+        exp = payload.get("exp")
+        if not isinstance(exp, (int, float)):
+            return False
+        return float(exp) > (time.time() if now is None else now)
+    except Exception:
+        return False
+
+
+# --- サイト設定（管理者が変更できる公開設定） ---
+
+SITE_CONFIG_KEYS = ("turnstile_site_key", "sample_text")
+
+
+def load_site_config(config: Config) -> dict[str, str]:
+    """永続化された管理者設定を読む。無ければ環境変数の既定値。"""
+    site_config = {
+        "turnstile_site_key": config.turnstile_site_key,
+        "sample_text": config.sample_text,
+    }
+    path = Path(config.site_config_path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return site_config
+    if isinstance(data, dict):
+        for key in SITE_CONFIG_KEYS:
+            value = data.get(key)
+            if isinstance(value, str) and value:
+                site_config[key] = value
+    return site_config
+
+
+def public_config(state: ApiState) -> dict[str, object]:
+    config = state.config
+    return {
+        "turnstile_site_key": state.site_config.get("turnstile_site_key", ""),
+        "sample_text": state.site_config.get("sample_text", ""),
+        "turnstile_required": bool(config.turnstile_secret),
+        "admin_enabled": bool(config.cf_access_team_domain and config.cf_access_aud),
+    }
+
+
+# --- Cloudflare Access JWT 検証（標準ライブラリのみ、RS256） ---
+
+# SHA-256 の DigestInfo プレフィックス（RSASSA-PKCS1-v1_5）
+_SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
+
+
+def _access_issuer(team_domain: str) -> str:
+    domain = team_domain.strip().removeprefix("https://").removeprefix("http://")
+    domain = domain.rstrip("/")
+    if "." not in domain:
+        domain = f"{domain}.cloudflareaccess.com"
+    return f"https://{domain}"
+
+
+def _verify_rs256(signing_input: bytes, signature: bytes, jwk: dict[str, object]) -> bool:
+    try:
+        n = int.from_bytes(_b64url_decode(str(jwk["n"])), "big")
+        e = int.from_bytes(_b64url_decode(str(jwk["e"])), "big")
+    except Exception:
+        return False
+    key_size = (n.bit_length() + 7) // 8
+    if len(signature) != key_size:
+        return False
+    encoded = pow(int.from_bytes(signature, "big"), e, n).to_bytes(key_size, "big")
+    digest = hashlib.sha256(signing_input).digest()
+    expected_tail = b"\x00" + _SHA256_DIGEST_INFO_PREFIX + digest
+    if not encoded.startswith(b"\x00\x01") or not encoded.endswith(expected_tail):
+        return False
+    padding = encoded[2 : len(encoded) - len(expected_tail)]
+    return len(padding) >= 8 and all(byte == 0xFF for byte in padding)
+
+
+async def verify_access_jwt(
+    state: ApiState, fetch_jwks: JwksFn, token: str
+) -> bool:
+    """Cf-Access-Jwt-Assertion をチームの JWKS で検証する。"""
+    config = state.config
+    try:
+        header_b64, payload_b64, signature_b64 = token.split(".")
+        header = json.loads(_b64url_decode(header_b64))
+        payload = json.loads(_b64url_decode(payload_b64))
+        signature = _b64url_decode(signature_b64)
+    except Exception:
+        return False
+    if header.get("alg") != "RS256":
+        return False
+    kid = header.get("kid")
+
+    async def find_key(force_refresh: bool) -> dict[str, object] | None:
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and state.jwks_cache is not None
+            and now - state.jwks_cache[0] < 3600
+        ):
+            jwks = state.jwks_cache[1]
+        else:
+            try:
+                jwks = await fetch_jwks()
+            except Exception as error:
+                logger.warning("Access JWKS の取得に失敗: %s", error)
+                return None
+            state.jwks_cache = (now, jwks)
+        keys = jwks.get("keys")
+        if not isinstance(keys, list):
+            return None
+        for key in keys:
+            if isinstance(key, dict) and (kid is None or key.get("kid") == kid):
+                return key
+        return None
+
+    jwk = await find_key(force_refresh=False)
+    if jwk is None:
+        # 鍵ローテーション直後の可能性に備えて一度だけ再取得する
+        jwk = await find_key(force_refresh=True)
+    if jwk is None:
+        return False
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    if not _verify_rs256(signing_input, signature, jwk):
+        return False
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)) or float(exp) <= time.time():
+        return False
+    if payload.get("iss") != _access_issuer(config.cf_access_team_domain):
+        return False
+    aud = payload.get("aud")
+    audiences = aud if isinstance(aud, list) else [aud]
+    return config.cf_access_aud in audiences
 
 
 def validate_text(raw: object, config: Config) -> str:
@@ -433,6 +772,51 @@ async def _default_engine_health(state: ApiState) -> tuple[bool, str]:
         return False, "unreachable"
 
 
+async def _default_fetch_speakers(state: ApiState) -> object:
+    assert state.session is not None
+    url = f"{state.config.coeiroink_base_url}/v1/speakers"
+    async with state.session.get(
+        url, timeout=ClientTimeout(total=5, connect=2)
+    ) as resp:
+        if resp.status != 200:
+            raise ApiError(502, "engine_error", "話者一覧を取得できません")
+        return await resp.json(content_type=None)
+
+
+async def _default_turnstile_verify(
+    state: ApiState, token: str, ip: str
+) -> bool:
+    assert state.session is not None
+    url = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+    data = {"secret": state.config.turnstile_secret, "response": token}
+    if ip and ip != "unknown":
+        data["remoteip"] = ip
+    try:
+        async with state.session.post(
+            url, data=data, timeout=ClientTimeout(total=10, connect=5)
+        ) as resp:
+            result = await resp.json(content_type=None)
+    except Exception as error:
+        logger.warning("Turnstile 検証に失敗: %s", error)
+        return False
+    return isinstance(result, dict) and result.get("success") is True
+
+
+async def _default_fetch_jwks(state: ApiState) -> dict[str, object]:
+    assert state.session is not None
+    issuer = _access_issuer(state.config.cf_access_team_domain)
+    url = f"{issuer}/cdn-cgi/access/certs"
+    async with state.session.get(
+        url, timeout=ClientTimeout(total=10, connect=5)
+    ) as resp:
+        if resp.status != 200:
+            raise ApiError(502, "jwks_error", "Access の公開鍵を取得できません")
+        data = await resp.json(content_type=None)
+    if not isinstance(data, dict):
+        raise ApiError(502, "jwks_error", "Access の公開鍵が不正です")
+    return data
+
+
 async def _synthesize_and_store(
     state: ApiState,
     synthesize: SynthesizeFn,
@@ -479,9 +863,27 @@ async def handle_synthesize(request: web.Request) -> web.StreamResponse:
         if not isinstance(payload, dict):
             raise ApiError(400, "invalid_json", "JSONオブジェクトを送ってください")
 
+        # Turnstile 設定時はセッション必須（キャッシュヒットも含む。
+        # ヒットだけ無認証にするとセッション発行を迂回できてしまうため）
+        if config.turnstile_secret:
+            auth = request.headers.get("Authorization", "")
+            token = (
+                auth.removeprefix("Bearer ").strip()
+                if auth.startswith("Bearer ")
+                else request.headers.get("X-Session-Token", "").strip()
+            )
+            if not token or not verify_session_token(config, token):
+                raise ApiError(
+                    401,
+                    "session_required",
+                    "セッションが必要です。Turnstile 検証後に /v1/session で発行してください",
+                )
         normalized_text = validate_text(payload.get("text"), config)
-        speaker_uuid, style_id = resolve_style(
-            payload.get("speaker_uuid"), payload.get("style_id")
+        speaker_uuid, style_id = await resolve_style(
+            state,
+            request.app[SPEAKERS_KEY],
+            payload.get("speaker_uuid"),
+            payload.get("style_id"),
         )
         speed_scale = validate_speed(payload.get("speed_scale"))
     except ApiError as error:
@@ -564,24 +966,116 @@ async def handle_speakers(request: web.Request) -> web.Response:
     retry = state.hit_limiter.check(ip)
     if retry is not None:
         return _rate_limited(retry)
-    speakers = [
-        {
-            "name": model.name,
-            "speaker_uuid": model.value.uuid,
-            "styles": [
-                {"style_id": style.id, "name": style.name}
-                for style in model.value.styles
-            ],
+    speakers = await get_speakers(state, request.app[SPEAKERS_KEY])
+    default = None
+    if speakers:
+        default = {
+            "speaker_uuid": speakers[0]["speaker_uuid"],
+            "style_id": speakers[0]["styles"][0]["style_id"],  # type: ignore[index]
         }
-        for model in Models
-    ]
-    default_uuid, default_style = Models.get_default_style()
+    return web.json_response({"speakers": speakers, "default": default})
+
+
+async def handle_session(request: web.Request) -> web.Response:
+    """Turnstile トークンを検証して短命セッションを発行する。"""
+    state: ApiState = request.app[STATE_KEY]
+    config = state.config
+    if not config.turnstile_secret:
+        # 未設定時は従来通りセッション不要（開発用）
+        return web.json_response(
+            {"turnstile_required": False, "session_token": None, "expires_in": 0}
+        )
+    ip = client_ip(request, config.trust_proxy)
+    retry = state.hit_limiter.check(ip)
+    if retry is not None:
+        return _rate_limited(retry)
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        payload = {}
+    token = ""
+    if isinstance(payload, dict):
+        raw = payload.get("turnstile_token") or payload.get("token")
+        if isinstance(raw, str):
+            token = raw
+    if not token:
+        return _error_response(
+            ApiError(400, "turnstile_required", "turnstile_token が必要です")
+        )
+    verify: TurnstileVerifyFn = request.app[TURNSTILE_VERIFY_KEY]
+    if not await verify(token, ip):
+        return _error_response(
+            ApiError(403, "turnstile_failed", "Turnstile 検証に失敗しました")
+        )
     return web.json_response(
         {
-            "speakers": speakers,
-            "default": {"speaker_uuid": default_uuid, "style_id": default_style},
+            "turnstile_required": True,
+            "session_token": issue_session_token(config),
+            "expires_in": config.session_ttl_seconds,
         }
     )
+
+
+async def handle_get_config(request: web.Request) -> web.Response:
+    state: ApiState = request.app[STATE_KEY]
+    return web.json_response(public_config(state))
+
+
+async def handle_put_admin_config(request: web.Request) -> web.Response:
+    """管理者設定の更新。Cloudflare Access の JWT が必須。
+
+    Access アプリ側で管理者だけに許可しておく前提で、ここでは
+    JWT の署名・aud・iss・exp を検証する（未設定時は無効）。
+    """
+    state: ApiState = request.app[STATE_KEY]
+    config = state.config
+    if not (config.cf_access_team_domain and config.cf_access_aud):
+        return _error_response(
+            ApiError(503, "admin_disabled", "管理者設定は無効です")
+        )
+    token = request.headers.get("Cf-Access-Jwt-Assertion", "").strip()
+    if not token or not await verify_access_jwt(
+        state, request.app[JWKS_KEY], token
+    ):
+        return _error_response(
+            ApiError(401, "admin_unauthorized", "Access 認証が必要です")
+        )
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        return _error_response(
+            ApiError(400, "invalid_json", "JSONとして読めません")
+        )
+    if not isinstance(payload, dict) or not payload:
+        return _error_response(
+            ApiError(400, "invalid_config", "設定オブジェクトを送ってください")
+        )
+    updated = dict(state.site_config)
+    for key, value in payload.items():
+        if key not in SITE_CONFIG_KEYS:
+            return _error_response(
+                ApiError(400, "unknown_config_key", f"未知の設定キーです: {key}")
+            )
+        if not isinstance(value, str) or len(value) > 200:
+            return _error_response(
+                ApiError(400, "invalid_config", f"{key} は200文字以内の文字列です")
+            )
+        if any(ord(char) < 0x20 for char in value):
+            return _error_response(
+                ApiError(400, "invalid_config", f"{key} に制御文字は使えません")
+            )
+        updated[key] = value
+    path = Path(config.site_config_path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(save_json_atomic, path, updated)
+    except OSError as error:
+        logger.error("サイト設定の保存に失敗: %s", error)
+        return _error_response(
+            ApiError(500, "config_save_failed", "設定を保存できませんでした")
+        )
+    state.site_config = updated
+    return web.json_response(public_config(state))
 
 
 async def handle_healthz(request: web.Request) -> web.Response:
@@ -628,8 +1122,11 @@ async def cors_middleware(
         response.headers["Access-Control-Allow-Origin"] = allowed_origin
         response.headers["Vary"] = "Origin"
         if request.method == "OPTIONS":
-            response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-            response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = (
+                "Content-Type, Authorization, X-Session-Token, "
+                "Cf-Access-Jwt-Assertion"
+            )
             response.headers["Access-Control-Max-Age"] = "86400"
         else:
             response.headers["Access-Control-Expose-Headers"] = "X-Cache, Retry-After"
@@ -640,6 +1137,9 @@ def create_app(
     config: Config | None = None,
     synthesize: SynthesizeFn | None = None,
     engine_health: EngineHealthFn | None = None,
+    fetch_speakers: SpeakersFn | None = None,
+    turnstile_verify: TurnstileVerifyFn | None = None,
+    fetch_jwks: JwksFn | None = None,
 ) -> web.Application:
     config = config or Config.from_env()
     cache_manager = VoiceCacheManager(
@@ -656,6 +1156,7 @@ def create_app(
             config.global_rate_limit_miss_per_minute
         ),
         synthesis_semaphore=asyncio.Semaphore(config.synthesis_concurrency),
+        site_config=load_site_config(config),
     )
 
     app = web.Application(
@@ -668,6 +1169,11 @@ def create_app(
         )
     )
     app[ENGINE_HEALTH_KEY] = engine_health or (lambda: _default_engine_health(state))
+    app[SPEAKERS_KEY] = fetch_speakers or (lambda: _default_fetch_speakers(state))
+    app[TURNSTILE_VERIFY_KEY] = turnstile_verify or (
+        lambda token, ip: _default_turnstile_verify(state, token, ip)
+    )
+    app[JWKS_KEY] = fetch_jwks or (lambda: _default_fetch_jwks(state))
 
     async def _on_startup(app_: web.Application) -> None:
         state.session = ClientSession()
@@ -681,6 +1187,9 @@ def create_app(
 
     app.router.add_post("/v1/synthesize", handle_synthesize)
     app.router.add_get("/v1/speakers", handle_speakers)
+    app.router.add_post("/v1/session", handle_session)
+    app.router.add_get("/v1/config", handle_get_config)
+    app.router.add_put("/v1/admin/config", handle_put_admin_config)
     app.router.add_get("/healthz", handle_healthz)
     return app
 
@@ -695,6 +1204,10 @@ def main() -> None:
         logger.warning("CORS_ORIGINS=* : 全オリジンからブラウザ経由で叩けます")
     if not config.cors_origins:
         logger.info("CORS_ORIGINS 未設定: CORS 無効（同一オリジンのみ）")
+    if not config.turnstile_secret:
+        logger.warning("TURNSTILE_SECRET 未設定: セッションなしで合成できます（開発用）")
+    if not (config.cf_access_team_domain and config.cf_access_aud):
+        logger.info("CF_ACCESS_* 未設定: 管理者設定エンドポイントは無効")
     logger.info(
         "tts-api listening on %s:%s (engine=%s, cache=%s)",
         config.host,
