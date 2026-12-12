@@ -1,0 +1,55 @@
+# tts-api の compose。tts-api/ ディレクトリで `docker compose up -d --build`。
+# 公開は Cloudflare Tunnel 等で 127.0.0.1:50033 へ向ける想定（README.md 参照）。
+services:
+  tts-api:
+    build:
+      context: ..
+      dockerfile: tts-api/Dockerfile
+    image: tts-api:latest
+    container_name: tts-api
+    restart: unless-stopped
+    # ホスト側は localhost のみにバインド（直接公開しない）
+    ports:
+      - "127.0.0.1:50033:50033"
+    # ホスト側 systemd の COEIROINK エンジン (127.0.0.1:50032) へ届くようにする。
+    # rootless Docker でも host-gateway は使える。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "50033"
+      COEIROINK_BASE_URL: "http://host.docker.internal:50032"
+      CACHE_DIR: "/data/cache"
+      CACHE_MAX_MB: "${CACHE_MAX_MB:-500}"
+      MAX_TEXT_LENGTH: "${MAX_TEXT_LENGTH:-200}"
+      # 公開Webアプリのオリジンをカンマ区切りで。未設定だと CORS 無効。
+      # 例: CORS_ORIGINS=https://example.com,https://app.example.com
+      CORS_ORIGINS: "${CORS_ORIGINS:-}"
+      # Cloudflare Tunnel 経由で公開する場合は true（CF-Connecting-IP を信用する）。
+      # Tunnel を経由しない直接公開では絶対に true にしないこと（IP詐称で
+      # レート制限を回避できる）。
+      TRUST_PROXY: "${TRUST_PROXY:-false}"
+      RATE_LIMIT_MISS_PER_MINUTE: "${RATE_LIMIT_MISS_PER_MINUTE:-10}"
+      RATE_LIMIT_HIT_PER_MINUTE: "${RATE_LIMIT_HIT_PER_MINUTE:-120}"
+      GLOBAL_RATE_LIMIT_MISS_PER_MINUTE: "${GLOBAL_RATE_LIMIT_MISS_PER_MINUTE:-60}"
+      SYNTHESIS_CONCURRENCY: "${SYNTHESIS_CONCURRENCY:-1}"
+      # 許可文字セット制限（任意）。設定時は正規化後テキストの全文字が
+      # この集合に含まれる場合のみ合成する。
+      ALLOWED_CHARACTERS: "${ALLOWED_CHARACTERS:-}"
+    volumes:
+      - tts-cache:/data/cache
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  tts-cache:
