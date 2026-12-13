@@ -10,6 +10,7 @@ TTS-Bot の音声生成（COEIROINK連携）とキャッシュ管理を切り出
     GET  /v1/speakers    利用可能な話者・表情一覧（話者は許可リスト固定、
                          表情はエンジンから動的取得）
     POST /v1/session     Turnstile トークンを検証し短命セッションを発行
+                         （TTS_API_KEYS 設定時は APIキーでも合成可）
     GET  /v1/config      公開設定（Turnstile サイトキー、サンプル文など）
     PUT  /v1/admin/config 管理者設定の更新（Cloudflare Access JWT 必須）
     GET  /healthz        APIとCOEIROINKエンジンの到達性
@@ -104,6 +105,10 @@ class Config:
     # セッショントークンの HMAC 秘密鍵。未設定時は TURNSTILE_SECRET から導出する。
     session_secret: str = ""
     session_ttl_seconds: int = 1800
+    # APIキー（アプリ組み込み用）。TTS_API_KEYS（カンマ区切り、複数可）
+    # 設定時のみ有効で、一致すれば Turnstile セッションなしで合成できる。
+    # 管理者API（/v1/admin/*）には使えない。未設定なら従来通り。
+    api_keys: tuple[str, ...] = ()
     # 管理者設定（Cloudflare Access）。両方設定時のみ PUT /v1/admin/config 有効。
     cf_access_team_domain: str = ""
     cf_access_aud: str = ""
@@ -170,6 +175,11 @@ class Config:
             turnstile_site_key=os.getenv("TURNSTILE_SITE_KEY", "").strip(),
             session_secret=os.getenv("SESSION_SECRET", "").strip(),
             session_ttl_seconds=max(60, _env_int("SESSION_TTL_SECONDS", 1800)),
+            api_keys=tuple(
+                key.strip()
+                for key in os.getenv("TTS_API_KEYS", "").split(",")
+                if key.strip()
+            ),
             cf_access_team_domain=os.getenv("CF_ACCESS_TEAM_DOMAIN", "").strip(),
             cf_access_aud=os.getenv("CF_ACCESS_AUD", "").strip(),
             site_config_path=os.getenv("SITE_CONFIG_PATH", "site-config.json"),
@@ -869,6 +879,31 @@ def _wav_response(path: Path, cache_status: str) -> web.FileResponse:
     return response
 
 
+def api_key_authorized(config: Config, request: web.Request) -> bool:
+    """APIキーが一致するか。キー値はログに出さない。
+
+    Authorization: Bearer <キー> と X-API-Key: <キー> の両方を受け付ける。
+    比較は定数時間比較で、設定済みキー全件と照合する。
+    """
+    if not config.api_keys:
+        return False
+    candidates = []
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        candidates.append(auth.removeprefix("Bearer ").strip())
+    header_key = request.headers.get("X-API-Key", "").strip()
+    if header_key:
+        candidates.append(header_key)
+    matched = False
+    for candidate in candidates:
+        if not candidate:
+            continue
+        for key in config.api_keys:
+            if hmac.compare_digest(candidate, key):
+                matched = True
+    return matched
+
+
 async def handle_synthesize(request: web.Request) -> web.StreamResponse:
     state: ApiState = request.app[STATE_KEY]
     config = state.config
@@ -881,8 +916,11 @@ async def handle_synthesize(request: web.Request) -> web.StreamResponse:
             raise ApiError(400, "invalid_json", "JSONオブジェクトを送ってください")
 
         # Turnstile 設定時はセッション必須（キャッシュヒットも含む。
-        # ヒットだけ無認証にするとセッション発行を迂回できてしまうため）
-        if config.turnstile_secret:
+        # ヒットだけ無認証にするとセッション発行を迂回できてしまうため）。
+        # ただし APIキーが一致する場合はセッションなしで合成できる
+        # （アプリ組み込み用。レート制限は従来通り適用される）。
+        # キー不一致・未提示は従来通りセッション判定へフォールバックする。
+        if config.turnstile_secret and not api_key_authorized(config, request):
             auth = request.headers.get("Authorization", "")
             token = (
                 auth.removeprefix("Bearer ").strip()
@@ -1141,7 +1179,7 @@ async def cors_middleware(
         if request.method == "OPTIONS":
             response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, OPTIONS"
             response.headers["Access-Control-Allow-Headers"] = (
-                "Content-Type, Authorization, X-Session-Token, "
+                "Content-Type, Authorization, X-Session-Token, X-API-Key, "
                 "Cf-Access-Jwt-Assertion"
             )
             response.headers["Access-Control-Max-Age"] = "86400"
