@@ -706,6 +706,25 @@ def _write_bytes_atomic(path: Path, data: bytes) -> None:
         raise
 
 
+async def _read_response_body(content: object, max_bytes: int) -> bytes:
+    """エンジン応答を全量読む（上限超過は engine_error）。
+
+    StreamReader.read(n) は n バイト全量ではなく、届いた最初の
+    チャンクだけを返すことがあるため、WAV が先頭数KBで切り捨て
+    られてしまう。チャンクを順次蓄積して全量を集める。
+    """
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in content.iter_chunked(64 * 1024):  # type: ignore[attr-defined]
+        total += len(chunk)
+        if total > max_bytes:
+            raise ApiError(
+                502, "engine_error", "音声合成エンジンの応答が大きすぎます"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _default_synthesize(
     state: ApiState,
     normalized_text: str,
@@ -742,14 +761,12 @@ async def _default_synthesize(
                 body = (await resp.text())[:200]
                 logger.error("COEIROINK returned %s: %s", resp.status, body)
                 raise ApiError(502, "engine_error", "音声合成エンジンがエラーを返しました")
-            data = await resp.content.read(MAX_WAV_BYTES + 1)
+            data = await _read_response_body(resp.content, MAX_WAV_BYTES)
     except ApiError:
         raise
     except Exception as error:  # 接続失敗・タイムアウト等
         logger.error("COEIROINK への接続に失敗: %s", error)
         raise ApiError(502, "engine_unavailable", "音声合成エンジンに接続できません") from error
-    if len(data) > MAX_WAV_BYTES:
-        raise ApiError(502, "engine_error", "音声合成エンジンの応答が大きすぎます")
     if len(data) < 44 or not data.startswith(b"RIFF"):
         logger.error("COEIROINK の応答が WAV ではない (%d bytes)", len(data))
         raise ApiError(502, "engine_error", "音声合成エンジンが不正な応答を返しました")
