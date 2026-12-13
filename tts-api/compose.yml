@@ -1,5 +1,8 @@
 # tts-api の compose。tts-api/ ディレクトリで `docker compose up -d --build`。
-# 公開は Cloudflare Tunnel 等で 127.0.0.1:50033 へ向ける想定（README.md 参照）。
+# 公開は Cloudflare Tunnel 等で 50033 へ向ける想定（README.md 参照）。
+# cloudflared がコンテナで動く場合は 127.0.0.1 宛てがコンテナ自身を指して
+# 届かないため、.env の TTS_API_BIND でホスト LAN IP にバインドし、
+# Tunnel 宛先も LAN IP にすること（README「公開」参照）。
 services:
   tts-api:
     build:
@@ -8,9 +11,13 @@ services:
     image: tts-api:latest
     container_name: tts-api
     restart: unless-stopped
-    # ホスト側は localhost のみにバインド（直接公開しない）
+    # ホスト側バインド。既定は localhost のみ（直接公開しない）。
+    # cloudflared がコンテナ稼働の環境では .env で
+    # TTS_API_BIND=<ホスト LAN IP> とし、Tunnel 宛先も LAN IP にする。
+    # その場合 LAN 内から直接届くため、Turnstile セッション必須と
+    # 管理者 API の Access JWT 検証が前提になる（README 参照）。
     ports:
-      - "127.0.0.1:50033:50033"
+      - "${TTS_API_BIND:-127.0.0.1}:50033:50033"
     # ホスト側 systemd の COEIROINK エンジンへ届くようにする。
     # 注意: rootless Docker（--disable-host-loopback）では
     # host.docker.internal はブリッジ側アドレスに解決され、ホストの
