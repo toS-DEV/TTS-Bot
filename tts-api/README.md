@@ -207,7 +207,17 @@ compose は bot 本体の `voice_cache` を `/data/cache` に
 概要のみ。実際の公開設定は運用側で行う。
 
 1. Tunnel の Public Hostname（例: `tts.example.com`）を
-   `http://127.0.0.1:50033` へ向ける
+   `http://127.0.0.1:50033` へ向ける。
+   ただし cloudflared 自体がコンテナで動く環境では、その
+   `127.0.0.1` は cloudflared コンテナ自身を指して届かず 502 になる。
+   その場合は `.env` に `TTS_API_BIND=<ホストの LAN IP>` を設定して
+   tts-api を LAN IP にバインドし、Tunnel 宛先も
+   `http://<ホストの LAN IP>:50033` にすること（静的配信など
+   Tunnel 宛先の他サービスも同様）。この形では LAN 内の端末から
+   API に直接届くため、Turnstile セッション必須（`TURNSTILE_SECRET`
+   設定）と管理者 API の Cloudflare Access JWT 検証
+   （`CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD` 設定）が前提になる。
+   あわせて ufw 等で LAN からの到達範囲を確認すること
 2. `.env` で `CORS_ORIGINS` に Web アプリのオリジンを設定し、
    `TRUST_PROXY=true` にする（レート制限のキーに
    `CF-Connecting-IP` を使うため）
