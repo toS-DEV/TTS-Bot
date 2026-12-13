@@ -492,6 +492,34 @@ class TtsApiTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(resp.status, 400)
 
+    async def test_read_response_body_collects_all_chunks(self) -> None:
+        # StreamReader.read(n) は最初のチャンクだけ返すことがあり、
+        # WAV が先頭数KBで切り捨てられた。小さいチャンクに分割された
+        # 応答でも全量が返ることを確認する。
+        class FakeContent:
+            def __init__(self, chunks: list[bytes]) -> None:
+                self.chunks = chunks
+
+            async def _iter(self):  # type: ignore[no-untyped-def]
+                for chunk in self.chunks:
+                    yield chunk
+
+            def iter_chunked(self, _size: int):  # type: ignore[no-untyped-def]
+                return self._iter()
+
+        wav = b"RIFF" + b"\x01" * 100_000
+        chunks = [wav[i : i + 997] for i in range(0, len(wav), 997)]
+        data = await tts_api._read_response_body(
+            FakeContent(chunks), tts_api.MAX_WAV_BYTES
+        )
+        self.assertEqual(data, wav)
+
+        # 上限を超えたら engine_error で打ち切る
+        with self.assertRaises(tts_api.ApiError) as ctx:
+            await tts_api._read_response_body(FakeContent(chunks), 1024)
+        self.assertEqual(ctx.exception.status, 502)
+        self.assertEqual(ctx.exception.code, "engine_error")
+
     def test_cache_cleanup_can_be_disabled(self) -> None:
         cache_dir = Path(self.tmp.name)
         wav = cache_dir / "dummy.wav"
