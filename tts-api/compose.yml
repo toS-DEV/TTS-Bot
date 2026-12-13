@@ -66,6 +66,10 @@ services:
       # セッション必須。SITE_KEY は /v1/config で公開される。
       TURNSTILE_SECRET: "${TURNSTILE_SECRET:-}"
       TURNSTILE_SITE_KEY: "${TURNSTILE_SITE_KEY:-}"
+      # APIキー（アプリ組み込み用、カンマ区切りで複数可）。設定時は
+      # 一致するキーで Turnstile セッションなしに合成できる。
+      # 管理者APIには使えない。未設定なら無効。
+      TTS_API_KEYS: "${TTS_API_KEYS:-}"
       SESSION_SECRET: "${SESSION_SECRET:-}"
       # 管理者設定（Cloudflare Access）。両方設定時のみ
       # PUT /v1/admin/config が有効になる。

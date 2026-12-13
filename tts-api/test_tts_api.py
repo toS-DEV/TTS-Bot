@@ -364,6 +364,65 @@ class TtsApiTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(resp.status, 401)
 
+    async def test_api_key_allows_synthesize_without_session(self) -> None:
+        client = await self.make_client(
+            turnstile_secret="secret",
+            api_keys=("key-one", "key-two"),
+        )
+        # Bearer の APIキーで合成できる（複数キーの2件目）
+        resp = await client.post(
+            "/v1/synthesize",
+            json={"text": "あ"},
+            headers={"Authorization": "Bearer key-two"},
+        )
+        self.assertEqual(resp.status, 200)
+        # X-API-Key ヘッダーでも合成できる
+        resp = await client.post(
+            "/v1/synthesize",
+            json={"text": "い"},
+            headers={"X-API-Key": "key-one"},
+        )
+        self.assertEqual(resp.status, 200)
+        # 不一致キーはセッション判定へ落ちて 401
+        resp = await client.post(
+            "/v1/synthesize",
+            json={"text": "う"},
+            headers={"Authorization": "Bearer wrong-key"},
+        )
+        self.assertEqual(resp.status, 401)
+        resp = await client.post(
+            "/v1/synthesize",
+            json={"text": "う"},
+            headers={"X-API-Key": "wrong-key"},
+        )
+        self.assertEqual(resp.status, 401)
+        # キー未提示も従来通り 401
+        resp = await client.post("/v1/synthesize", json={"text": "う"})
+        self.assertEqual(resp.status, 401)
+        # APIキーは管理者APIには使えない（Access 未設定時は 503 のまま）
+        resp = await client.put(
+            "/v1/admin/config",
+            json={"sample_text": "x"},
+            headers={"X-API-Key": "key-one"},
+        )
+        self.assertEqual(resp.status, 503)
+
+    async def test_api_key_disabled_when_unset(self) -> None:
+        # TTS_API_KEYS 未設定時は APIキー認証が無効で従来動作
+        client = await self.make_client(turnstile_secret="secret")
+        resp = await client.post(
+            "/v1/synthesize",
+            json={"text": "あ"},
+            headers={"Authorization": "Bearer key-one"},
+        )
+        self.assertEqual(resp.status, 401)
+        resp = await client.post(
+            "/v1/synthesize",
+            json={"text": "あ"},
+            headers={"X-API-Key": "key-one"},
+        )
+        self.assertEqual(resp.status, 401)
+
     async def test_session_not_required_when_turnstile_unset(self) -> None:
         client = await self.make_client()
         resp = await client.post("/v1/session", json={})
