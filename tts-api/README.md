@@ -9,8 +9,8 @@ TTS-Bot の音声生成（COEIROINK 連携）とキャッシュ管理を切り�
   speaker_uuid + style_id）。`speed_scale=1.0` のときは bot 本体の
   キャッシュファイルと完全に互換
 - COEIROINK エンジン自体はコンテナ化しない。ホスト側 systemd で
-  動いているエンジン（`127.0.0.1:50032`）を
-  `host.docker.internal:50032` 経由で叩く
+  動いているエンジン（`127.0.0.1:50032`）を叩く。接続先は
+  `COEIROINK_BASE_URL` で上書きできる（後述のブリッジポート参照）
 - 辞書（3レイヤー）は Discord 固有のため含まない。正規化
   （NFKC・カタカナ→ひらがな等）のみ bot 本体と共有する
 
@@ -99,6 +99,57 @@ async function speak(text) {
 
 前提: ホスト側で COEIROINK エンジンが `127.0.0.1:50032` で
 稼働していること。
+
+### エンジンへの接続（ブリッジポート）
+
+rootless Docker が `--disable-host-loopback` 付きの場合、
+コンテナ内の `host.docker.internal` はブリッジ側アドレス
+（例: 172.17.0.1）に解決され、ホストの `127.0.0.1` には
+届かない。この状態で既定の `http://host.docker.internal:50032`
+を使うと、エンジンが `127.0.0.1:50032` のみで待ち受けている限り
+接続できず `/healthz` が 503 になる（2026-12-13 実機で確認）。
+
+対策として、ホスト側にブリッジポートを立てて中継する。
+systemd ユーザーユニットで `systemd-socket-proxyd` を使う例:
+
+```ini
+# ~/.config/systemd/user/coeiroink-bridge.socket
+[Unit]
+Description=COEIROINK bridge port for rootless Docker containers
+
+[Socket]
+ListenStream=50035
+
+[Install]
+WantedBy=sockets.target
+```
+
+```ini
+# ~/.config/systemd/user/coeiroink-bridge.service
+[Unit]
+Description=COEIROINK bridge proxy (50035 -> 127.0.0.1:50032)
+Requires=coeiroink-bridge.socket
+After=coeiroink-bridge.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:50032
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now coeiroink-bridge.socket
+```
+
+そのうえで `tts-api/.env` に次を設定して再作成する:
+
+```sh
+COEIROINK_BASE_URL=http://host.docker.internal:50035
+```
+
+注意: ブリッジポートは全インターフェースで待ち受けるため、
+そのままだと LAN からもエンジンに届いてしまう。ufw 等で
+50035 への LAN からの接続を遮断しておくこと
+（コンテナからの接続はブリッジ経由で届く）。
 
 ```sh
 cd tts-api
