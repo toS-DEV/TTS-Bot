@@ -11,6 +11,15 @@ services:
     image: tts-api:latest
     container_name: tts-api
     restart: unless-stopped
+    # 実行ユーザー。既定はイメージの非 root（10001:10001）。
+    # bot の voice_cache を共有マウントする rootless Docker 環境では、
+    # コンテナ内 UID 10001 がホスト側 subuid にマップされ、ホスト所有の
+    # voice_cache に書けず合成結果の保存が PermissionError で落ちることが
+    # ある。その場合は .env で TTS_API_USER=0:0 とする（rootless では
+    # コンテナ root がホストの実行ユーザーにマップされるため書ける）。
+    # rootful Docker では 0:0 が実 root になるので設定しないこと。
+    # 詳細は README「rootless Docker とボリューム権限」参照。
+    user: "${TTS_API_USER:-10001:10001}"
     # ホスト側バインド。既定は localhost のみ（直接公開しない）。
     # cloudflared がコンテナ稼働の環境では .env で
     # TTS_API_BIND=<ホスト LAN IP> とし、Tunnel 宛先も LAN IP にする。
