@@ -190,14 +190,24 @@ compose は bot 本体の `voice_cache` を `/data/cache` に
 一方、キャッシュのバインドマウント先（bot の `voice_cache`）は
 ホスト側の所有者・権限がそのまま見える。rootless Docker では
 コンテナ内 UID 10001 はホスト側の subuid 範囲にマップされるため、
-そのままでは書けないことが多い。対処の例:
+ホスト所有（bot 実行ユーザー）の `voice_cache` にはそのままでは
+書けない。読み取り（キャッシュヒット判定・既存ファイル配信）は
+できても、新規保存と API 側キャッシュ削除が
+`PermissionError` で失敗し、合成は HTTP 500 になる。対処の例:
 
-- ホスト側ディレクトリに、コンテナ内 UID 10001 に対応する
+- `.env` に `TTS_API_USER=0:0` を設定する（推奨。rootless Docker
+  ではコンテナ root がホストの実行ユーザーにマップされるため、
+  bot 所有の `voice_cache` に書けるようになる。cap は全て落として
+  あり read_only なので、実質の権限はマウント先への書き込みに
+  限られる）。**rootful Docker では 0:0 が実 root になるため
+  設定しないこと。**
+- またはホスト側ディレクトリに、コンテナ内 UID 10001 に対応する
   ホスト UID への書き込み権限を ACL で付ける
   （`setfacl`。対応 UID は `/etc/subuid` から計算する）
-- または compose の `user:` を bot の実行 UID に合わせて
-  上書きする（その場合 `/data/config` ボリュームの所有権も
-  合わせること）
+
+なお `TTS_API_USER=0:0` に切り替えた場合、名前付きボリューム
+`tts-config`（`/data/config`）内の既存ファイルは旧 UID 所有の
+ままだが、コンテナ root からは読み書きできる。
 
 権限が合っていないと合成結果の保存に失敗するので、
 初回起動時にキャッシュミスの合成が通ることを必ず確認すること。
@@ -257,6 +267,7 @@ compose は bot 本体の `voice_cache` を `/data/cache` に
 | `SITE_CONFIG_PATH` | `site-config.json` | 管理者設定の永続化先（compose では `/data/config/site-config.json`） |
 | `SAMPLE_TEXT` | `吾輩は猫である、名前はまだない` | サンプル試聴文（管理者設定で上書き可） |
 | `VOICE_CACHE_HOST_DIR` | `../voice_cache` | compose 用。bot の `voice_cache` のホスト側パス |
+| `TTS_API_USER` | `10001:10001` | compose 用。コンテナ実行ユーザー。rootless Docker で `voice_cache` を共有する場合は `0:0`（rootful では設定しない） |
 
 bot 本体側の環境変数:
 
