@@ -30,7 +30,11 @@ TTS-Bot の音声生成（COEIROINK 連携）とキャッシュ管理を切り�
   一方、許可話者の表情（style）はエンジンから動的取得するので、
   表情の追加は設定変更なしで反映される。許可外は 400
 - `TURNSTILE_SECRET` 設定時はセッション必須（下記 `/v1/session`）。
-  `Authorization: Bearer <session_token>` で送る
+  `Authorization: Bearer <session_token>` で送る。ただし
+  `TTS_API_KEYS` 設定時は、一致する APIキーを
+  `Authorization: Bearer <キー>` または `X-API-Key: <キー>` で
+  送ればセッションなしで合成できる（アプリ組み込み用。
+  レート制限は従来通り適用され、管理者APIには使えない）
 - `speed_scale`（任意）: 0.5〜2.0、既定 1.0。速度ごとに別キャッシュ
 
 レスポンスは `audio/wav`。`X-Cache: HIT`（キャッシュ）/
@@ -262,6 +266,7 @@ compose は bot 本体の `voice_cache` を `/data/cache` に
 | `TURNSTILE_SITE_KEY` | （空） | `/v1/config` で公開されるサイトキー（管理者設定で上書き可） |
 | `SESSION_SECRET` | （空） | セッション署名鍵。空なら `TURNSTILE_SECRET` から導出 |
 | `SESSION_TTL_SECONDS` | `1800` | セッション有効期間（秒） |
+| `TTS_API_KEYS` | （空） | APIキー（カンマ区切り、複数可）。設定時、一致するキーでセッションなしに合成できる。管理者APIには使えない |
 | `CF_ACCESS_TEAM_DOMAIN` | （空） | Cloudflare Access のチーム名かドメイン。管理者設定に必須 |
 | `CF_ACCESS_AUD` | （空） | Access アプリの Audience タグ。管理者設定に必須 |
 | `SITE_CONFIG_PATH` | `site-config.json` | 管理者設定の永続化先（compose では `/data/config/site-config.json`） |
@@ -277,14 +282,18 @@ bot 本体側の環境変数:
 
 ## 濫用対策と限界
 
-ブラウザから直接叩く公開 API なので、API キーは埋め込んでも
-見えてしまい認証にならない。そのため守りは以下で構成する。
+ブラウザから直接叩く公開 API なので、Web 経路の守りは
+Turnstile セッションで構成する。APIキー（`TTS_API_KEYS`）は
+アプリ組み込み用の任意機能で、ブラウザに埋め込むと見えて
+しまうため Web 経路の認証にはならない。守りは以下で構成する。
 
 - IP 単位レート制限（新規合成は厳しく、キャッシュヒットは緩く）
   ＋全体の新規合成上限。超過は 429 + `Retry-After`
 - テキスト長上限、制御文字拒否、ボディサイズ上限
 - 話者は許可リスト固定（表情のみ動的取得）
 - `TURNSTILE_SECRET` 設定時は Turnstile 検証済みセッション必須
+  （`TTS_API_KEYS` 設定時は一致する APIキーでも可。管理者APIは
+  Access JWT のままで APIキーでは開けない）
 - 合成の同時実行数制限と待ちキュー上限。同一テキストの同時
   リクエストは 1 回の合成に集約（キャッシュスタンピード防止）
 - キャッシュ容量上限（古い順削除）でディスクを圧迫させない
