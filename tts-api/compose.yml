@@ -11,14 +11,20 @@ services:
     # ホスト側は localhost のみにバインド（直接公開しない）
     ports:
       - "127.0.0.1:50033:50033"
-    # ホスト側 systemd の COEIROINK エンジン (127.0.0.1:50032) へ届くようにする。
-    # rootless Docker でも host-gateway は使える。
+    # ホスト側 systemd の COEIROINK エンジンへ届くようにする。
+    # 注意: rootless Docker（--disable-host-loopback）では
+    # host.docker.internal はブリッジ側アドレスに解決され、ホストの
+    # 127.0.0.1 には届かない。エンジンが 127.0.0.1 のみで待ち受ける
+    # 環境では、ブリッジポート（systemd-socket-proxyd 等で
+    # 50035 -> 127.0.0.1:50032 と中継）を立て、.env で
+    # COEIROINK_BASE_URL=http://host.docker.internal:50035 と上書きする。
+    # 詳細は README の「エンジンへの接続（ブリッジポート）」参照。
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
       HOST: "0.0.0.0"
       PORT: "50033"
-      COEIROINK_BASE_URL: "http://host.docker.internal:50032"
+      COEIROINK_BASE_URL: "${COEIROINK_BASE_URL:-http://host.docker.internal:50032}"
       CACHE_DIR: "/data/cache"
       CACHE_MAX_MB: "${CACHE_MAX_MB:-1024}"
       MAX_TEXT_LENGTH: "${MAX_TEXT_LENGTH:-200}"
