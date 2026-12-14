@@ -320,13 +320,14 @@ class AudioEngine:
                         "Content-Type": "application/json",
                         "Accept": "audio/wav",
                     },
-                    timeout=10,
+                    # オンデマンド起動のコールドスタートを見込む
+                    timeout=60,
                 )
 
             try:
                 async with self.api_semaphore:
                     response = await asyncio.wait_for(
-                        asyncio.to_thread(call_api), timeout=30.0
+                        asyncio.to_thread(call_api), timeout=90.0
                     )
             except asyncio.TimeoutError:
                 self.logger.error("Prepare audio timeout")
@@ -411,7 +412,8 @@ class AudioEngine:
                                 style_uuid=item.get("style_uuid"),
                                 style_id=item.get("style_id"),
                             ),
-                            timeout=40.0,
+                            # コールドスタート＋合成待ち行列を見込む
+                            timeout=120.0,
                         )
                     except asyncio.TimeoutError:
                         self.logger.error(

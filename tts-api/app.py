@@ -13,7 +13,8 @@ TTS-Bot の音声生成（COEIROINK連携）とキャッシュ管理を切り出
                          （TTS_API_KEYS 設定時は APIキーでも合成可）
     GET  /v1/config      公開設定（Turnstile サイトキー、サンプル文など）
     PUT  /v1/admin/config 管理者設定の更新（Cloudflare Access JWT 必須）
-    GET  /healthz        APIとCOEIROINKエンジンの到達性
+    GET  /healthz        API自体の死活（エンジンはオンデマンド起動のため
+                         プローブしない）
 
 公開前提の守り（詳細は README.md）:
     - CORS 許可オリジン（CORS_ORIGINS、未設定なら CORS 無効）
@@ -125,7 +126,8 @@ class Config:
     global_rate_limit_miss_per_minute: int = 60
     synthesis_concurrency: int = 1
     synthesis_queue_max: int = 8
-    engine_timeout_seconds: float = 30.0
+    # オンデマンド起動のコールドスタート（数十秒）を見込む
+    engine_timeout_seconds: float = 90.0
     # 設定時は正規化後テキストの全文字がこの集合に含まれる場合のみ許可
     allowed_characters: str = ""
 
@@ -163,7 +165,7 @@ class Config:
             synthesis_concurrency=max(1, _env_int("SYNTHESIS_CONCURRENCY", 1)),
             synthesis_queue_max=max(0, _env_int("SYNTHESIS_QUEUE_MAX", 8)),
             engine_timeout_seconds=max(
-                1.0, float(_env_int("ENGINE_TIMEOUT_SECONDS", 30))
+                1.0, float(_env_int("ENGINE_TIMEOUT_SECONDS", 90))
             ),
             allowed_characters=os.getenv("ALLOWED_CHARACTERS", ""),
             allowed_speaker_uuids=tuple(
@@ -1134,14 +1136,16 @@ async def handle_put_admin_config(request: web.Request) -> web.Response:
 
 
 async def handle_healthz(request: web.Request) -> web.Response:
-    engine_health: EngineHealthFn = request.app[ENGINE_HEALTH_KEY]
-    reachable, detail = await engine_health()
+    # エンジンはオンデマンド起動（接続で起動・無通信で停止）のため、
+    # 監視プローブでエンジンへ接続すると起こし続けてしまう。
+    # ここでは API 自体の死活だけを返し、エンジンはプローブしない。
+    # エンジン障害は合成リクエストの失敗（502）で検知する。
     return web.json_response(
         {
-            "status": "ok" if reachable else "degraded",
-            "engine": {"reachable": reachable, "detail": detail},
+            "status": "ok",
+            "engine": {"reachable": None, "detail": "on-demand (not probed)"},
         },
-        status=200 if reachable else 503,
+        status=200,
     )
 
 

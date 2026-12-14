@@ -80,8 +80,11 @@ Access アプリ側で管理者だけに許可しておくこと。
 
 ### `GET /healthz`
 
-API と COEIROINK エンジンの到達性。エンジンに届かない場合は
-503 と `{"status": "degraded", ...}`。
+API 自体の死活。エンジンはオンデマンド起動（接続で起動・無通信で
+停止）のため、監視プローブで起こさないようエンジンへは接続しない。
+常に 200 と `{"status": "ok", "engine": {"reachable": null,
+"detail": "on-demand (not probed)"}}` を返す。エンジン障害は
+合成リクエストの失敗（502）で検知する。
 
 ### ブラウザからの利用例
 
@@ -111,7 +114,7 @@ rootless Docker が `--disable-host-loopback` 付きの場合、
 （例: 172.17.0.1）に解決され、ホストの `127.0.0.1` には
 届かない。この状態で既定の `http://host.docker.internal:50032`
 を使うと、エンジンが `127.0.0.1:50032` のみで待ち受けている限り
-接続できず `/healthz` が 503 になる（2026-12-13 実機で確認）。
+接続できず合成が失敗する（2026-12-13 実機で確認）。
 
 対策として、ホスト側にブリッジポートを立てて中継する。
 systemd ユーザーユニットで `systemd-socket-proxyd` を使う例:
@@ -259,7 +262,7 @@ compose は bot 本体の `voice_cache` を `/data/cache` に
 | `GLOBAL_RATE_LIMIT_MISS_PER_MINUTE` | `60` | 全体での新規合成の上限/分（0で無効） |
 | `SYNTHESIS_CONCURRENCY` | `1` | 合成の同時実行数 |
 | `SYNTHESIS_QUEUE_MAX` | `8` | 合成待ちキューの上限。超過は 503 |
-| `ENGINE_TIMEOUT_SECONDS` | `30` | エンジンへのタイムアウト |
+| `ENGINE_TIMEOUT_SECONDS` | `90` | エンジンへのタイムアウト（オンデマンド起動のコールドスタート込み） |
 | `ALLOWED_CHARACTERS` | （空） | 設定時、正規化後テキストの全文字がこの集合内の場合のみ合成 |
 | `ALLOWED_SPEAKER_UUIDS` | （空） | 公開を許可する話者 UUID（カンマ区切り）。空なら現在の1話者のみ |
 | `TURNSTILE_SECRET` | （空） | 設定時、合成にセッション必須になる |
