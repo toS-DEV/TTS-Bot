@@ -11,6 +11,8 @@ from discord.ext import commands
 import utils.text_processor as logic
 from models.voice_style import Models
 from services.audio_engine import AudioEngine
+from services.child_manager import ChildManager
+from services.child_pool import ChildEntry, ChildPool, ChildTokenStore, SessionKey
 from services.config_store import ConfigStore
 from services.dictionary_manager import DictionaryManager
 from services.user_dictionary_manager import UserDictionaryManager
@@ -39,11 +41,21 @@ class VoiceCog(commands.Cog):
         self.config_store = config_store or ConfigStore(logger=self.logger)
         self.dict_manager = dict_manager or DictionaryManager()
         self.user_dict_manager = user_dict_manager or getattr(bot, "user_dict_manager", None)
-        self.text_channels: dict[int, discord.TextChannel] = {}
-        self.voice_clients: dict[int, discord.VoiceClient] = {}
-        self.voice_channels: dict[int, discord.VoiceChannel] = {}
-        self.last_speaker_id: dict[int, int] = {}
-        self.last_speak_time: dict[int, datetime] = {}
+        # セッションは (guild_id, voice_channel_id) 単位。
+        # 同一ギルドの複数VCを子Botで同時に読み上げられる。
+        self.text_channels: dict[SessionKey, discord.TextChannel] = {}
+        self.voice_clients: dict[SessionKey, discord.VoiceClient] = {}
+        self.voice_channels: dict[SessionKey, discord.VoiceChannel] = {}
+        self.session_child: dict[SessionKey, ChildEntry] = {}
+        self.last_speaker_id: dict[SessionKey, int] = {}
+        self.last_speak_time: dict[SessionKey, datetime] = {}
+        self.child_pool = ChildPool()
+        self.child_manager = ChildManager(
+            self.child_pool,
+            ChildTokenStore(),
+            self.logger,
+            on_child_voice_disconnect=self._on_child_voice_disconnect,
+        )
 
         self.se_dir = "Extra/EX_Voice"
         self._update_se_keywords()
@@ -94,14 +106,85 @@ class VoiceCog(commands.Cog):
                 return parsed
         return Models.get_default_style()
 
+    def _cleanup_session(self, key: SessionKey) -> None:
+        """切断時にセッション単位の状態をすべて破棄する（冪等）。"""
+        self.text_channels.pop(key, None)
+        self.voice_clients.pop(key, None)
+        self.voice_channels.pop(key, None)
+        self.session_child.pop(key, None)
+        self.last_speaker_id.pop(key, None)
+        self.last_speak_time.pop(key, None)
+        self.child_pool.release(key)
+        self.audio_engine.clear_session_data(key)
+
     def _cleanup_guild(self, guild_id: int) -> None:
-        """切断時にギルド単位の状態をすべて破棄する（冪等）。"""
-        self.text_channels.pop(guild_id, None)
-        self.voice_clients.pop(guild_id, None)
-        self.voice_channels.pop(guild_id, None)
-        self.last_speaker_id.pop(guild_id, None)
-        self.last_speak_time.pop(guild_id, None)
-        self.audio_engine.clear_guild_data(guild_id)
+        for key in [k for k in self.voice_clients if k[0] == guild_id]:
+            self._cleanup_session(key)
+
+    async def _on_child_voice_disconnect(self, child_id: int) -> None:
+        for key, entry in list(self.session_child.items()):
+            if entry.child_id == child_id:
+                self._cleanup_session(key)
+                self.logger.info(
+                    f"Child bot disconnected from VC; cleaned up session {key}"
+                )
+
+    def get_voice_client(self, key: SessionKey) -> discord.VoiceClient | None:
+        return self.voice_clients.get(key)
+
+    async def connect_session(
+        self,
+        guild: discord.Guild,
+        channel: discord.VoiceChannel,
+        text_channel: discord.TextChannel,
+    ) -> tuple[discord.VoiceClient, ChildEntry] | None:
+        """空き子Bot（無ければ親自身）をリースしてVCへ接続する。
+
+        既に同じVCのセッションがあればそれを返す。
+        空きが無ければ None。
+        """
+        key: SessionKey = (guild.id, channel.id)
+        existing = self.voice_clients.get(key)
+        if existing is not None and existing.is_connected():
+            self.text_channels[key] = text_channel
+            return existing, self.session_child[key]
+
+        entry = self.child_pool.acquire(key)
+        if entry is None:
+            return None
+        try:
+            if entry.is_parent:
+                vc = await channel.connect()
+            else:
+                client = entry.client
+                if not isinstance(client, discord.Client):
+                    raise RuntimeError("child client is not running")
+                child_guild = client.get_guild(guild.id)
+                if child_guild is None:
+                    raise RuntimeError("child bot is not in this guild")
+                child_channel = child_guild.get_channel(channel.id)
+                if not isinstance(child_channel, discord.VoiceChannel):
+                    raise RuntimeError("child bot cannot see the voice channel")
+                vc = await child_channel.connect()
+        except Exception:
+            self.child_pool.release(key)
+            raise
+        self.voice_clients[key] = vc
+        self.voice_channels[key] = channel
+        self.text_channels[key] = text_channel
+        self.session_child[key] = entry
+        return vc, entry
+
+    def session_key_for_member(
+        self, guild_id: int, member: discord.Member
+    ) -> SessionKey | None:
+        """メンバーが居るVCのセッションキー。無ければギルド内唯一のもの。"""
+        if member.voice and member.voice.channel:
+            key = (guild_id, member.voice.channel.id)
+            if key in self.voice_clients:
+                return key
+        keys = [k for k in self.voice_clients if k[0] == guild_id]
+        return keys[0] if len(keys) == 1 else None
 
     # ------------------------------------------------------------------
     # 自動参加 & ボイス状態更新イベント
@@ -122,10 +205,11 @@ class VoiceCog(commands.Cog):
             and after.channel is None
             and member.guild
         ):
-            self._cleanup_guild(member.guild.id)
+            if before.channel is not None:
+                self._cleanup_session((member.guild.id, before.channel.id))
             self.logger.info(
                 f"Bot was disconnected from VC in {member.guild.name}; "
-                "cleaned up guild state"
+                "cleaned up session state"
             )
             return
 
@@ -138,7 +222,8 @@ class VoiceCog(commands.Cog):
         # 1. 自動参加ロジック (VCに入室したとき)
         if after.channel and before.channel != after.channel:
             config = self.config_store.get_auto_join_config(guild_id)
-            is_connected = guild_id in self.voice_clients and self.voice_clients[guild_id].is_connected()
+            auto_key = (guild_id, after.channel.id)
+            is_connected = auto_key in self.voice_clients and self.voice_clients[auto_key].is_connected()
             if (
                 config
                 and config.get("voice_channel_id") == after.channel.id
@@ -150,14 +235,19 @@ class VoiceCog(commands.Cog):
 
                 ):
                     try:
-                        vc = await after.channel.connect()
-                        self.voice_clients[guild_id] = vc
-                        self.text_channels[guild_id] = text_channel
-                        self.voice_channels[guild_id] = after.channel
+                        connected = await self.connect_session(
+                            guild, after.channel, text_channel
+                        )
+                        if connected is None:
+                            self.logger.warning(
+                                "Auto-join skipped: no free child bot"
+                            )
+                            return
 
                         style_uuid, style_id = self.get_style(guild.me.id, guild_id)
                         await self.audio_engine.enqueue({
                             "guild_id": guild_id,
+                            "voice_channel_id": after.channel.id,
                             "author_id": guild.me.id,
                             "content": f"自動参加しました。【{after.channel.name}】の読み上げを開始します。",
                             "style_uuid": style_uuid,
@@ -175,7 +265,9 @@ class VoiceCog(commands.Cog):
 
         # 2. 参加・退出・カメラ・配信通知の読み上げロジック
         action_text = ""
-        target_vc = self.voice_channels.get(guild_id)
+        event_channel = after.channel or before.channel
+        notify_key = (guild_id, event_channel.id) if event_channel else None
+        target_vc = self.voice_channels.get(notify_key) if notify_key else None
 
         if target_vc:
             # 参加
@@ -239,6 +331,7 @@ class VoiceCog(commands.Cog):
             await self.audio_engine.enqueue(
                 {
                     "guild_id": guild_id,
+                    "voice_channel_id": notify_key[1] if notify_key else 0,
                     "author_id": member.id,
                     "content": full_text,
                     "style_uuid": style_uuid,
@@ -250,17 +343,18 @@ class VoiceCog(commands.Cog):
             )
 
         # 2. 自動切断ロジック (VCにBot以外のメンバーがいなくなったとき)
-        if before.channel and guild_id in self.voice_clients:
-            bot_vc = self.voice_channels.get(guild_id)
-            if bot_vc and before.channel.id == bot_vc.id:
+        if before.channel:
+            leave_key = (guild_id, before.channel.id)
+            bot_vc = self.voice_channels.get(leave_key)
+            if bot_vc is not None:
                 # Bot以外のメンバー（非Bot）数をカウント
                 non_bot_members = [m for m in bot_vc.members if not m.bot]
                 if len(non_bot_members) == 0:
-                    vc = self.voice_clients[guild_id]
+                    vc = self.voice_clients[leave_key]
                     if vc.is_connected():
                         await vc.disconnect()
 
-                    self._cleanup_guild(guild_id)
+                    self._cleanup_session(leave_key)
                     self.logger.info(
                         f"Auto-left {bot_vc.name} in {guild.name} (No human members left)"
                     )
@@ -331,22 +425,32 @@ class VoiceCog(commands.Cog):
         # 1. 音声エンジンのループを開始（安全策）
         self.audio_engine.start()
 
-        # 2. VC接続・移動処理
-        if guild.voice_client is None:
-            vc = await channel.connect()
-            await interaction.followup.send(f"【{channel.name}】に接続しました。")
-        else:
-            vc = cast(discord.VoiceClient, guild.voice_client)
-            if vc.channel and vc.channel.id != channel.id:
-                await vc.move_to(channel)
-                await interaction.followup.send(f"【{channel.name}】に移動しました。")
-            else:
-                await interaction.followup.send("すでに接続しています。", ephemeral=True)
-
+        # 2. 空き子Bot（無ければ親自身）をリースしてVC接続
         guild_id = guild.id
-        self.text_channels[guild_id] = text_channel
-        self.voice_clients[guild_id] = vc
-        self.voice_channels[guild_id] = channel
+        key: SessionKey = (guild_id, channel.id)
+        already = key in self.voice_clients and self.voice_clients[key].is_connected()
+        try:
+            connected = await self.connect_session(guild, channel, text_channel)
+        except Exception:
+            self.logger.exception("Failed to connect to VC")
+            await interaction.followup.send(
+                "VCへの接続に失敗しました。子Botがこのサーバーに招待されているか確認してください。",
+                ephemeral=True,
+            )
+            return
+        if connected is None:
+            await interaction.followup.send(
+                "空いている子Botがありません。子Botを追加するか、他のVCの読み上げを終了してください。",
+                ephemeral=True,
+            )
+            return
+        _vc, entry = connected
+        if already:
+            await interaction.followup.send("すでに接続しています。", ephemeral=True)
+            return
+        await interaction.followup.send(
+            f"【{channel.name}】に接続しました。（担当: {entry.public_label()}）"
+        )
 
         # 3. スタイルと group_id を取得してキューに投入
         style_uuid, style_id = self.get_style(guild.me.id, guild_id)
@@ -354,6 +458,7 @@ class VoiceCog(commands.Cog):
 
         await self.audio_engine.enqueue({
             "guild_id": guild_id,
+            "voice_channel_id": channel.id,
             "group_id": group_id,
             "author_id": guild.me.id,
             "content": f"【{channel.name}】に参加しました。",
@@ -372,26 +477,42 @@ class VoiceCog(commands.Cog):
             return
 
         is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
-        vc = self.voice_clients.get(guild_id)
+        key = (
+            self.session_key_for_member(guild_id, interaction.user)
+            if isinstance(interaction.user, discord.Member)
+            else None
+        )
+        vc = self.voice_clients.get(key) if key else None
         if vc and vc.is_playing() and is_admin:
             vc.stop()
             await interaction.followup.send("管理者の権限で現在の再生を停止したよ。")
 
-        self.audio_engine.filter_user_queue(guild_id, interaction.user.id, is_admin)
+        self.audio_engine.filter_user_queue(
+            guild_id,
+            interaction.user.id,
+            is_admin,
+            voice_channel_id=key[1] if key else None,
+        )
         await interaction.followup.send(f"{interaction.user.display_name}さんの未再生キューをクリアしたよ。")
 
     @app_commands.command(name="leave", description="ボイスチャンネルから切断します。")
     async def leave(self, interaction: discord.Interaction):
         await interaction.response.defer()
         guild = interaction.guild
-        if guild and guild.id in self.voice_clients:
+        key = (
+            self.session_key_for_member(guild.id, interaction.user)
+            if guild and isinstance(interaction.user, discord.Member)
+            else None
+        )
+        if guild and key is not None:
             await interaction.followup.send("読み上げを終了して切断します。")
-            vc = self.voice_clients[guild.id]
+            vc = self.voice_clients[key]
             guild_id = guild.id
 
             style_uuid, style_id = self.get_style(guild.me.id, guild_id)
             await self.audio_engine.enqueue({
                 "guild_id": guild_id,
+                "voice_channel_id": key[1],
                 "author_id": guild.me.id,
                 "content": "読み上げを終わります",
                 "style_uuid": style_uuid,
@@ -402,14 +523,14 @@ class VoiceCog(commands.Cog):
             await asyncio.sleep(0.5)
 
             wait_count = 0
-            while (not self.audio_engine.is_empty() or vc.is_playing() or self.audio_engine.is_reading.get(guild_id, False)) and wait_count < 20:
+            while (vc.is_playing() or self.audio_engine.is_reading.get(key, False)) and wait_count < 20:
                 await asyncio.sleep(0.5)
                 wait_count += 1
 
             if vc.is_connected():
                 await vc.disconnect()
 
-            self._cleanup_guild(guild_id)
+            self._cleanup_session(key)
         else:
             await interaction.followup.send("Botはボイスチャンネルに参加していません。", ephemeral=True)
 
@@ -419,24 +540,25 @@ class VoiceCog(commands.Cog):
             return
 
         guild_id = message.guild.id
-        if guild_id not in self.voice_clients or not message.content:
-            return
-        if self.text_channels.get(guild_id) != message.channel:
+        if not message.content:
             return
 
         member = message.author
         if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
             return
 
-        bot_vc = self.voice_channels.get(guild_id)
-        if bot_vc and member.voice.channel.id != bot_vc.id:
+        # 発言者が居るVCのセッションで、対象テキストチャンネルが一致するもの
+        key: SessionKey = (guild_id, member.voice.channel.id)
+        if key not in self.voice_clients:
+            return
+        if self.text_channels.get(key) != message.channel:
             return
 
         now = discord.utils.utcnow()
-        raw_last_time = self.last_speak_time.get(guild_id)
+        raw_last_time = self.last_speak_time.get(key)
         last_time = raw_last_time if isinstance(raw_last_time, datetime) else datetime.fromtimestamp(0, tz=timezone.utc)
 
-        is_continuous = (self.last_speaker_id.get(guild_id) == message.author.id and (now - last_time).total_seconds() < 60)
+        is_continuous = (self.last_speaker_id.get(key) == message.author.id and (now - last_time).total_seconds() < 60)
 
         # 1. テキストの基本整形（文字置換や辞書適用）
         processed_text = logic.process_text(
@@ -545,6 +667,7 @@ class VoiceCog(commands.Cog):
                     await self.audio_engine.enqueue_play_waiting(
                         {
                             "guild_id": guild_id,
+                            "voice_channel_id": key[1],
                             "group_id": group_id,
                             "file_path": str(cache_path),
                             "sequence_number": seq_idx,
@@ -556,6 +679,7 @@ class VoiceCog(commands.Cog):
                     await self.audio_engine.enqueue(
                         {
                             "guild_id": guild_id,
+                            "voice_channel_id": key[1],
                             "group_id": group_id,
                             "author_id": message.author.id,
                             "content": content,
@@ -567,8 +691,8 @@ class VoiceCog(commands.Cog):
                         }
                     )
 
-        self.last_speaker_id[guild_id] = message.author.id
-        self.last_speak_time[guild_id] = now
+        self.last_speaker_id[key] = message.author.id
+        self.last_speak_time[key] = now
 
         await self.bot.process_commands(message)
 
