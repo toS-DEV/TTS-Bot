@@ -17,6 +17,7 @@ from services.audio_engine import AudioEngine
 from services.bump_server import BumpServer
 from services.cache_manager import VoiceCacheManager
 from services.config_store import ConfigStore
+from services.internal_api import InternalApiServer
 from services.dictionary_manager import DictionaryManager
 from services.user_dictionary_manager import UserDictionaryManager
 
@@ -50,6 +51,8 @@ class MyBot(commands.Bot):
         self.voice_cog: VoiceCog | None = None
         # BumpServer はデフォルト無効。有効化された場合のみ setup_hook で作る。
         self.bump_server: BumpServer | None = None
+        # 内部API（NENELoBo temp-voice 連携）もシークレット設定時のみ。
+        self.internal_api_server: InternalApiServer | None = None
 
         # AudioEngine の初期化（VoiceCog の voice_clients を安全に参照）
         self.audio_engine = AudioEngine(
@@ -125,6 +128,9 @@ class MyBot(commands.Bot):
         # 3. BumpServer の起動（デフォルト無効）
         await self._start_bump_server(logger)
 
+        # 4. 内部APIの起動（シークレット未設定なら無効）
+        await self._start_internal_api_server(logger)
+
     async def _start_bump_server(self, logger: logging.Logger) -> None:
         """環境変数に基づいて BumpServer を起動する。
 
@@ -179,6 +185,49 @@ class MyBot(commands.Bot):
         if not started:
             self.bump_server = None
 
+    async def _start_internal_api_server(self, logger: logging.Logger) -> None:
+        """TTS_INTERNAL_API_SECRET があるときだけ内部APIを起動する。
+
+        NENELoBo temp-voice 連携用。バインドは既定 127.0.0.1。
+        NENELoBo がコンテナで動く環境では TTS_INTERNAL_API_HOST に
+        ホストの LAN IP を指定し、ufw で LAN 内のみに制限すること
+        （Tunnel 等で公開しない）。起動失敗でも bot 自体は動かす。
+        """
+        secret = os.getenv("TTS_INTERNAL_API_SECRET", "").strip()
+        if not secret:
+            logger.info(
+                "Internal API is disabled (TTS_INTERNAL_API_SECRET not set)"
+            )
+            return
+        host = os.getenv("TTS_INTERNAL_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        raw_port = os.getenv("TTS_INTERNAL_API_PORT", "50036").strip() or "50036"
+        try:
+            port = int(raw_port)
+            if not 1 <= port <= 65535:
+                raise ValueError(f"port out of range: {port}")
+        except ValueError:
+            logger.error(
+                f"Invalid TTS_INTERNAL_API_PORT={raw_port!r}; "
+                "Internal API will not be started"
+            )
+            return
+        assert self.voice_cog is not None
+        self.internal_api_server = InternalApiServer(
+            start_func=self.voice_cog.start_internal_session,
+            stop_func=self.voice_cog.stop_internal_session,
+            host=host,
+            port=port,
+            secret=secret,
+        )
+        try:
+            started = await self.internal_api_server.start()
+        except Exception:
+            logger.exception("Failed to start Internal API; continuing without it")
+            self.internal_api_server = None
+            return
+        if not started:
+            self.internal_api_server = None
+
     async def on_ready(self):
         logger = self.logger.getChild("on_ready")
         await self.tree.sync()
@@ -197,6 +246,12 @@ class MyBot(commands.Bot):
             except Exception:
                 logger.exception("Failed to stop BumpServer cleanly")
             self.bump_server = None
+        if getattr(self, "internal_api_server", None) is not None:
+            try:
+                await self.internal_api_server.stop()
+            except Exception:
+                logger.exception("Failed to stop Internal API cleanly")
+            self.internal_api_server = None
         if getattr(self, "voice_cog", None) is not None:
             try:
                 await self.voice_cog.child_manager.shutdown()

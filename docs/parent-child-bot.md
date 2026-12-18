@@ -51,11 +51,35 @@ Discordの仕様上、1つのBotアカウントは1ギルドにつき1つのVC�
   カウンタモード暗号化＋encrypt-then-MAC）。
 - 未設定の場合は保存せずメモリのみ。親を再起動したら再登録が必要。
 
-## NENELoBo連携（将来）
+## NENELoBo連携（temp-voice 自動読み上げ）
 
-コード統合はせず、親Botに内部API（子の追加・削除・状態取得、
-読み上げ開始・停止）を足して、NENELoBo側はコマンド入口だけを持つ想定。
-テキスト監視とセッション状態は親Bot側に寄せたままにする。
+コード統合はせず、親Botの内部APIで連携する。NENELoBo の temp-voice で
+管理しているVC（入口VC・個人部屋・増設VC）に最初の人間が入ると、
+NENELoBo が対応する聞き専テキストチャンネルIDと一緒に開始を通知し、
+全員抜ける／部屋が消えると停止を通知する。テキスト監視・セッション・
+子Botのリースは親Bot側に寄せたまま。手動 `/join` のセッションは
+内部APIの開始・停止では上書き・切断しない（conflict を返す）。
+
+- 有効化: `.env` に `TTS_INTERNAL_API_SECRET` を設定する（未設定なら無効）。
+  NENELoBo 側にも同じ値を `TTS_INTERNAL_API_SECRET` で設定する。
+- 待ち受け: `TTS_INTERNAL_API_HOST`（既定 127.0.0.1）/
+  `TTS_INTERNAL_API_PORT`（既定 50036）。
+  NENELoBo が rootless Docker のコンテナで動く環境では
+  `host.docker.internal` がホストに届かないため、HOST にホストの
+  LAN IP を指定し、NENELoBo 側の URL も `http://<LAN IP>:50036` にする。
+  ufw で LAN 内のみ許可し、Cloudflare Tunnel 等では公開しない。
+- 認証: ヘッダー `X-TTS-Internal-Secret` を定数時間比較で照合。
+- エンドポイント（どちらも冪等）:
+  - `POST /internal/tts/start` `{guild_id, voice_channel_id, text_channel_id}`
+    → `started` / `already_active` / `conflict`（手動セッションあり）/
+    `no_free_child`（子不足、503）
+  - `POST /internal/tts/stop` `{guild_id, voice_channel_id}`
+    → `stopped` / `not_active` / `conflict`（手動セッションは切らない）
+  - `GET /internal/healthz`（要認証）
+- 前提: 親Botは聞き専テキストを見て読めること、担当する子Bot（親
+  フォールバック含む）は一時VCへ接続・発言できること。NENELoBo 側の
+  `TTS_BOT_USER_IDS` に親＋子のユーザーIDを入れておくと、一時VCと
+  聞き専テキストの権限上書きに自動で含まれる。
 
 ## 未決事項
 
