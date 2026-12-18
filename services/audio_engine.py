@@ -31,6 +31,7 @@ from utils.normalize import normalize_for_synthesis
 
 class TTSQueueItem(TypedDict, total=False):
     guild_id: int
+    voice_channel_id: int
     group_id: str
     author_id: int
     content: str
@@ -42,11 +43,9 @@ class TTSQueueItem(TypedDict, total=False):
     effects: dict[str, bool] | None
 
 
-# 再生セッションのキー。現在は guild_id そのもの。
-# 将来 (guild_id, voice_channel_id) のタプルに拡張する場合は、この型と
-# _session_key() の生成箇所を変更し、is_reading（guild_id キーの公開
-# インターフェース）と get_voice_client_fn への引数の変換を合わせること。
-SessionKey = int
+# 再生セッションのキー。(guild_id, voice_channel_id)。
+# voice_channel_id が無い旧形式アイテムは 0 として扱う。
+SessionKey = tuple[int, int]
 
 # 同時に走らせる生成ワーカー数の上限。合成APIは api_semaphore で
 # 直列化されるため、これはキャッシュ命中・SE通過の並行度を決める。
@@ -92,7 +91,7 @@ class AudioEngine:
         bot: discord.Client,
         cache_manager: VoiceCacheManager,
         get_style_fn: Callable[[int, int | None], tuple[str, int]],
-        get_voice_client_fn: Callable[[int], discord.VoiceClient | None],
+        get_voice_client_fn: Callable[[SessionKey], discord.VoiceClient | None],
         logger: logging.Logger,
     ):
         self.bot = bot
@@ -112,7 +111,7 @@ class AudioEngine:
         self.api_semaphore = asyncio.Semaphore(1)
         self.play_skip_timeout = _SEGMENT_SKIP_TIMEOUT
 
-        self.is_reading: dict[int, bool] = {}
+        self.is_reading: dict[SessionKey, bool] = {}
         self._sessions: dict[SessionKey, _PlaybackSession] = {}
         self.play_group_counters: dict[int, int] = {}
 
@@ -160,8 +159,8 @@ class AudioEngine:
                 session.task.cancel()
                 session.task = None
 
-        for guild_id in self.is_reading:
-            self.is_reading[guild_id] = False
+        for key in self.is_reading:
+            self.is_reading[key] = False
 
     # ------------------------------------------------------------------
     # 公開インターフェース: 投入
@@ -200,27 +199,37 @@ class AudioEngine:
     # ------------------------------------------------------------------
     # 公開インターフェース: 破棄・フィルタ
     # ------------------------------------------------------------------
-    def clear_guild_data(self, guild_id: int) -> None:
-        """ギルドの再生状態、再生待ちグループ、キュー内のデータを全て破棄する"""
-        session = self._sessions.pop(self._session_key(guild_id), None)
+    def clear_session_data(self, key: SessionKey) -> None:
+        """セッション（ギルド×VC）の再生状態とキュー内データを破棄する"""
+        guild_id = key[0]
+        session = self._sessions.pop(key, None)
         if session is not None and session.task is not None:
             # 再生中なら _play_audio_and_wait 側でVC再生も止める。
             if session.task is not _current_task_or_none():
                 session.task.cancel()
             session.task = None
 
-        self.is_reading[guild_id] = False
+        self.is_reading[key] = False
+
+        def _matches(item: TTSQueueItem) -> bool:
+            return self._item_session_key(item) == key
+
+        self._extract_from_generation_queue(_matches)
+        self._cancel_generation_workers(_matches)
+
+    def clear_guild_data(self, guild_id: int) -> None:
+        """ギルド内の全セッションを破棄する（後方互換用）。"""
+        keys = [k for k in self._sessions if k[0] == guild_id]
+        for key in keys:
+            self.clear_session_data(key)
         self.play_group_counters.pop(guild_id, None)
 
-        self._extract_from_generation_queue(
-            lambda item: item.get("guild_id") == guild_id
-        )
-        self._cancel_generation_workers(
-            lambda item: item.get("guild_id") == guild_id
-        )
-
     def filter_user_queue(
-        self, guild_id: int, author_id: int, is_admin: bool = False
+        self,
+        guild_id: int,
+        author_id: int,
+        is_admin: bool = False,
+        voice_channel_id: int | None = None,
     ) -> None:
         """特定のユーザー（または管理者権限での全ユーザー）の未再生キューを破棄する。
 
@@ -228,15 +237,29 @@ class AudioEngine:
         除去したセグメントには墓標を立てて欠番タイムアウトを待たせない。
         再生中のセグメント自体は止めない（管理者skip時の停止は呼び出し側）。
         """
-        session = self._sessions.get(self._session_key(guild_id))
+        # voice_channel_id 指定時はそのセッションだけ、未指定時は
+        # ギルド内の全セッションを対象にする。
+        if voice_channel_id is not None:
+            sessions = [
+                s for s in [self._sessions.get((guild_id, voice_channel_id))]
+                if s is not None
+            ]
+        else:
+            sessions = [s for k, s in self._sessions.items() if k[0] == guild_id]
 
-        if is_admin and session is not None:
+        if is_admin:
             # 再生タスクが保持中のグループ参照は、同一性チェックで
             # 「もう現行グループではない」と判定されて自然に次へ進む。
-            session.groups.clear()
+            for s in sessions:
+                s.groups.clear()
 
         def _matches(item: TTSQueueItem) -> bool:
             if item.get("guild_id") != guild_id:
+                return False
+            if (
+                voice_channel_id is not None
+                and item.get("voice_channel_id", 0) != voice_channel_id
+            ):
                 return False
             return is_admin or item.get("author_id") == author_id
 
@@ -245,16 +268,15 @@ class AudioEngine:
         for removed in self._cancel_generation_workers(_matches):
             self._mark_segment_skipped(removed)
 
-        if session is not None and not is_admin:
-            for group in session.groups.values():
-                for seq, item in list(group.items.items()):
-                    item_author = item.get("author_id", group.author_id)
-                    if item_author == author_id:
-                        del group.items[seq]
-                        group.skipped.add(seq)
-            session.wakeup.set()
-        elif session is not None:
-            session.wakeup.set()
+        for s in sessions:
+            if not is_admin:
+                for group in s.groups.values():
+                    for seq, item in list(group.items.items()):
+                        item_author = item.get("author_id", group.author_id)
+                        if item_author == author_id:
+                            del group.items[seq]
+                            group.skipped.add(seq)
+            s.wakeup.set()
 
     # ------------------------------------------------------------------
     # 音声合成
@@ -429,6 +451,7 @@ class AudioEngine:
             self._deliver_play_item(
                 {
                     "guild_id": guild_id,
+                    "voice_channel_id": item.get("voice_channel_id", 0),
                     "group_id": item.get("group_id"),
                     "author_id": author_id,
                     "content": content,
@@ -448,9 +471,12 @@ class AudioEngine:
     # 再生: セッション・グループ順序バッファ
     # ------------------------------------------------------------------
     @staticmethod
-    def _session_key(guild_id: int) -> SessionKey:
-        # 将来 (guild_id, voice_channel_id) に拡張する場合はここで組む。
-        return guild_id
+    def _item_session_key(item: TTSQueueItem) -> SessionKey:
+        return (item.get("guild_id", 0), item.get("voice_channel_id", 0))
+
+    @staticmethod
+    def session_key(guild_id: int, voice_channel_id: int = 0) -> SessionKey:
+        return (guild_id, voice_channel_id)
 
     def _register_group(self, item: TTSQueueItem) -> None:
         """アイテムのグループを再生順序に登録する（投入順を保証）。"""
@@ -463,9 +489,10 @@ class AudioEngine:
             group_id = self.generate_group_id(guild_id)
             item["group_id"] = group_id
 
-        session = self._sessions.get(self._session_key(guild_id))
+        key = self._item_session_key(item)
+        session = self._sessions.get(key)
         if session is None:
-            session = _PlaybackSession(key=self._session_key(guild_id))
+            session = _PlaybackSession(key=key)
             self._sessions[session.key] = session
 
         seq = item.get("sequence_number", 0)
@@ -496,7 +523,7 @@ class AudioEngine:
             self.logger.debug("Play item without guild/group dropped")
             return
 
-        session = self._sessions.get(self._session_key(guild_id))
+        session = self._sessions.get(self._item_session_key(item))
         group = session.groups.get(group_id) if session is not None else None
         if session is None or group is None:
             self.logger.debug(
@@ -523,7 +550,8 @@ class AudioEngine:
 
     async def _playback_loop(self, session: _PlaybackSession) -> None:
         """ギルド専用の再生タスク。先頭グループを順に再生する。"""
-        guild_id = session.key
+        key = session.key
+        guild_id = key[0]
         while True:
             if not session.groups:
                 # 状態確認と clear の間に await を挟まないので、
@@ -536,7 +564,7 @@ class AudioEngine:
             try:
                 await self._play_group(session, group)
             except asyncio.CancelledError:
-                self.is_reading[guild_id] = False
+                self.is_reading[key] = False
                 raise
             except Exception as e:  # noqa: BLE001
                 # 1グループの異常でギルドの再生全体を止めない。
@@ -547,13 +575,14 @@ class AudioEngine:
                     del session.groups[group.group_id]
             finally:
                 if not session.groups:
-                    self.is_reading[guild_id] = False
+                    self.is_reading[key] = False
 
     async def _play_group(
         self, session: _PlaybackSession, group: _GroupBuffer
     ) -> None:
         """1グループをセグメント順に再生し切る（または破棄する）。"""
-        guild_id = session.key
+        key = session.key
+        guild_id = key[0]
 
         while True:
             if session.groups.get(group.group_id) is not group:
@@ -576,7 +605,7 @@ class AudioEngine:
                     return  # グループ破棄（VC切断など）
                 continue
 
-            vc = self.get_voice_client_fn(guild_id)
+            vc = self.get_voice_client_fn(key)
             if not (vc and vc.is_connected()):
                 # VCが切れているギルドのグループは詰まらせず破棄する。
                 self.logger.info(
@@ -584,14 +613,14 @@ class AudioEngine:
                 )
                 if session.groups.get(group.group_id) is group:
                     del session.groups[group.group_id]
-                self.is_reading[guild_id] = False
+                self.is_reading[key] = False
                 return
 
             audio_path = item.get("file_path")
             if audio_path is not None and os.path.exists(audio_path):
                 next_item = group.items.get(seq + 1)
                 next_path = next_item.get("file_path") if next_item else None
-                self.is_reading[guild_id] = True
+                self.is_reading[key] = True
                 try:
                     await self._play_audio_and_wait(
                         vc,
@@ -600,7 +629,7 @@ class AudioEngine:
                         effects=item.get("effects"),
                     )
                 finally:
-                    self.is_reading[guild_id] = False
+                    self.is_reading[key] = False
             # file_path が None（合成失敗）や欠けたファイルは読み飛ばす。
 
             group.items.pop(seq, None)
@@ -616,7 +645,8 @@ class AudioEngine:
         戻り値 False: グループを破棄したので再生を終えよ。
         タイムアウト（従来30秒相当）で欠番をスキップする。
         """
-        guild_id = session.key
+        key = session.key
+        guild_id = key[0]
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.play_skip_timeout
 
@@ -628,7 +658,7 @@ class AudioEngine:
             if group.next_index != seq:
                 return True
 
-            vc = self.get_voice_client_fn(guild_id)
+            vc = self.get_voice_client_fn(key)
             if not (vc and vc.is_connected()):
                 self.logger.info(
                     f"Discarding group {group.group_id} guild {guild_id}: "
@@ -636,7 +666,7 @@ class AudioEngine:
                 )
                 if session.groups.get(group.group_id) is group:
                     del session.groups[group.group_id]
-                self.is_reading[guild_id] = False
+                self.is_reading[key] = False
                 return False
 
             remaining = deadline - loop.time()
@@ -773,7 +803,7 @@ class AudioEngine:
         group_id = item.get("group_id")
         if guild_id is None or group_id is None:
             return
-        session = self._sessions.get(self._session_key(guild_id))
+        session = self._sessions.get(self._item_session_key(item))
         if session is None:
             return
         group = session.groups.get(group_id)
