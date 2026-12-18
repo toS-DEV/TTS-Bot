@@ -35,6 +35,7 @@ class FakeChannel:
     def __init__(self, channel_id, name="vc"):
         self.id = channel_id
         self.name = name
+        self.members = []
         self.voice_client = FakeVoiceClient()
 
     async def connect(self):
@@ -62,10 +63,15 @@ def make_cog():
     cog.voice_channels = {}
     cog.session_child = {}
     cog.session_origin = {}
+    cog.announced_members = {}
     cog.last_speaker_id = {}
     cog.last_speak_time = {}
     cog.child_pool = ChildPool()
     cog.audio_engine = mock.Mock()
+    cog.audio_engine.enqueue = mock.AsyncMock()
+    cog.user_dict_manager = None
+    cog.dict_manager = mock.Mock()
+    cog.get_style = lambda user_id, guild_id=None: ("uuid", 0)
     guild = FakeGuild(1)
     guild.channels = {
         10: FakeChannel(10, "vc1"),
