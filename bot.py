@@ -8,6 +8,7 @@ import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from cogs.child import ChildCog
 from cogs.config import ConfigCog
 from cogs.dictionary import DictionaryCog
 from cogs.user_dictionary import UserDictionaryCog
@@ -72,9 +73,9 @@ class MyBot(commands.Bot):
             datefmt="%Y-%m-%d %H:%M:%S",
         )
 
-    def _get_voice_client(self, guild_id: int) -> discord.VoiceClient | None:
+    def _get_voice_client(self, key) -> discord.VoiceClient | None:
         if self.voice_cog:
-            return self.voice_cog.voice_clients.get(guild_id)
+            return self.voice_cog.get_voice_client(key)
         return None
 
     def _get_user_style(
@@ -109,6 +110,16 @@ class MyBot(commands.Bot):
         await self.add_cog(dict_cog)
         await self.add_cog(user_dict_cog)
         await self.add_cog(self.voice_cog)
+        await self.add_cog(ChildCog(self, self.logger))
+
+        # 暗号化保存された子Botを復元する。親のログインを待たせないよう
+        # バックグラウンドで進め、失敗しても親は通常通り動かす。
+        import asyncio
+
+        asyncio.get_running_loop().create_task(
+            self.voice_cog.child_manager.restore(),
+            name="tts-child-restore",
+        )
         logger.info("Successfully loaded ConfigCog and VoiceCog")
 
         # 3. BumpServer の起動（デフォルト無効）
@@ -154,7 +165,7 @@ class MyBot(commands.Bot):
         self.bump_server = BumpServer(
             bot=self,
             enqueue_func=self.audio_engine.enqueue,
-            is_vc_connected_func=lambda g_id: self._get_voice_client(g_id) is not None,
+            is_vc_connected_func=lambda g_id: bool(self.voice_cog) and any(k[0] == g_id for k in self.voice_cog.voice_clients),
             host=host,
             port=port,
             secret=secret,
@@ -186,6 +197,11 @@ class MyBot(commands.Bot):
             except Exception:
                 logger.exception("Failed to stop BumpServer cleanly")
             self.bump_server = None
+        if getattr(self, "voice_cog", None) is not None:
+            try:
+                await self.voice_cog.child_manager.shutdown()
+            except Exception:
+                logger.exception("Failed to stop child bots cleanly")
         if hasattr(self, "audio_engine"):
             self.audio_engine.stop()
         if hasattr(self, "config_store"):
