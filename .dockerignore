@@ -1,0 +1,13 @@
+.git
+.github
+.venv
+__pycache__
+**/__pycache__
+.env
+data
+voice_cache
+Extra
+tts-api
+tests
+docs
+*.md
