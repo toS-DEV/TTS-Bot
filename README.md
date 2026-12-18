@@ -34,6 +34,8 @@ uv run python bot.py
 | `BUMP_SERVER_ENABLED` | BumpServer（独自機能）の有効化。デフォルト無効 |
 | `BUMP_SERVER_HOST` / `BUMP_SERVER_PORT` | BumpServer の待機アドレス・ポート |
 | `BUMP_SERVER_SECRET` | BumpServer の共有シークレット（有効化時は必須） |
+| `TTS_INTERNAL_API_SECRET` | 内部API（NENELoBo temp-voice 連携）の共有シークレット。未設定なら無効 |
+| `TTS_INTERNAL_API_HOST` / `TTS_INTERNAL_API_PORT` | 内部APIの待機アドレス・ポート（既定 127.0.0.1:50036） |
 
 ## 辞書の3レイヤー
 
@@ -62,7 +64,7 @@ LAN外に公開する場合はリバースプロキシ等で追加の制限を�
 
 ## 設計メモ
 
-- 親子Bot構成（複数VC同時読み上げ）の将来案は [docs/parent-child-bot.md](docs/parent-child-bot.md) を参照
+- 親子Bot構成（複数VC同時読み上げ）と NENELoBo temp-voice 連携の内部APIは [docs/parent-child-bot.md](docs/parent-child-bot.md) を参照
 - テキストは合成前にひらがな統一等の正規化を行い、音声キャッシュの再利用率を上げている。
   漢字の読み変換（mecab系）は、辞書データの重さと固有名詞の誤読リスクに対して
   COEIROINK 側の漢字処理で足りるため現時点では入れていない
