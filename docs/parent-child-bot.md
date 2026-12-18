@@ -75,11 +75,16 @@ NENELoBo が対応する聞き専テキストチャンネルIDと一緒に開始
     `no_free_child`（子不足、503）
   - `POST /internal/tts/stop` `{guild_id, voice_channel_id}`
     → `stopped` / `not_active` / `conflict`（手動セッションは切らない）
+  - `GET /internal/tts/bots` → `{status, bot_user_ids}`（親＋現在
+    ログイン中の子BotのID一覧、文字列。`/child add`・`remove` の
+    結果が即反映される）
   - `GET /internal/healthz`（要認証）
 - 前提: 親Botは聞き専テキストを見て読めること、担当する子Bot（親
-  フォールバック含む）は一時VCへ接続・発言できること。NENELoBo 側の
-  `TTS_BOT_USER_IDS` に親＋子のユーザーIDを入れておくと、一時VCと
-  聞き専テキストの権限上書きに自動で含まれる。
+  フォールバック含む）は一時VCへ接続・発言できること。親＋子の
+  ユーザーIDは NENELoBo が `GET /internal/tts/bots` から自動取得して
+  一時VCと聞き専テキストの権限上書きに含めるので、手書きは不要。
+  子を増やすときは `/child add` と招待だけで、NENELoBo 側の設定
+  変更・再起動はいらない。
 
 ## 未決事項
 
