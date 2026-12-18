@@ -1,0 +1,198 @@
+import logging
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from cogs.voice import VoiceCog
+from services.child_pool import ChildPool
+from services.internal_api import InternalApiServer
+
+SECRET = "test-internal-secret"
+
+
+class FakeVoiceClient:
+    def __init__(self):
+        self.connected = True
+        self.disconnect_calls = 0
+
+    def is_connected(self):
+        return self.connected
+
+    def is_playing(self):
+        return False
+
+    async def disconnect(self):
+        self.disconnect_calls += 1
+        self.connected = False
+
+
+class FakeChannel:
+    def __init__(self, channel_id, name="vc"):
+        self.id = channel_id
+        self.name = name
+        self.voice_client = FakeVoiceClient()
+
+    async def connect(self):
+        self.voice_client.connected = True
+        return self.voice_client
+
+    def __str__(self):
+        return self.name
+
+
+class FakeGuild:
+    def __init__(self, guild_id=1):
+        self.id = guild_id
+        self.channels = {}
+
+    def get_channel(self, channel_id):
+        return self.channels.get(channel_id)
+
+
+def make_cog():
+    cog = object.__new__(VoiceCog)
+    cog.logger = logging.getLogger("test.voice")
+    cog.text_channels = {}
+    cog.voice_clients = {}
+    cog.voice_channels = {}
+    cog.session_child = {}
+    cog.session_origin = {}
+    cog.last_speaker_id = {}
+    cog.last_speak_time = {}
+    cog.child_pool = ChildPool()
+    cog.audio_engine = mock.Mock()
+    guild = FakeGuild(1)
+    guild.channels = {
+        10: FakeChannel(10, "vc1"),
+        11: FakeChannel(11, "vc1-chat"),
+        20: FakeChannel(20, "vc2"),
+        21: FakeChannel(21, "vc2-chat"),
+        30: FakeChannel(30, "vc3"),
+        31: FakeChannel(31, "vc3-chat"),
+    }
+    cog.bot = mock.Mock()
+    cog.bot.get_guild = lambda guild_id: guild if guild_id == 1 else None
+    return cog, guild
+
+
+class InternalSessionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_start_stop_idempotent(self):
+        cog, _guild = make_cog()
+        result, status = await cog.start_internal_session(1, 10, 11)
+        self.assertEqual((result["status"], status), ("started", 200))
+        self.assertEqual(cog.session_origin[(1, 10)], "internal")
+        # 再送しても二重接続しない。聞き専が作り直されたら差し替える
+        result, status = await cog.start_internal_session(1, 10, 11)
+        self.assertEqual(result["status"], "already_active")
+        result, _ = await cog.stop_internal_session(1, 10)
+        self.assertEqual(result["status"], "stopped")
+        result, status = await cog.stop_internal_session(1, 10)
+        self.assertEqual((result["status"], status), ("not_active", 200))
+
+    async def test_manual_session_not_overwritten_or_stopped(self):
+        cog, guild = make_cog()
+        await cog.connect_session(guild, guild.channels[10], guild.channels[11])
+        result, status = await cog.start_internal_session(1, 10, 21)
+        self.assertEqual((result["status"], status), ("conflict", 409))
+        self.assertEqual(cog.text_channels[(1, 10)].id, 11)
+        result, status = await cog.stop_internal_session(1, 10)
+        self.assertEqual((result["status"], status), ("conflict", 409))
+        self.assertIn((1, 10), cog.voice_clients)
+
+    async def test_no_free_child(self):
+        cog, _guild = make_cog()
+        await cog.start_internal_session(1, 10, 11)  # 親フォールバック
+        result, status = await cog.start_internal_session(1, 20, 21)
+        self.assertEqual((result["status"], status), ("no_free_child", 503))
+
+    async def test_not_found(self):
+        cog, _guild = make_cog()
+        result, status = await cog.start_internal_session(404, 10, 11)
+        self.assertEqual((result["status"], status), ("guild_not_found", 404))
+        result, status = await cog.start_internal_session(1, 999, 11)
+        self.assertEqual(result["status"], "voice_channel_not_found")
+        result, status = await cog.start_internal_session(1, 10, 999)
+        self.assertEqual(result["status"], "text_channel_not_found")
+
+
+class InternalApiHttpTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.calls = []
+
+        async def start_func(guild_id, voice_channel_id, text_channel_id):
+            self.calls.append(("start", guild_id, voice_channel_id, text_channel_id))
+            return {"status": "started"}, 200
+
+        async def stop_func(guild_id, voice_channel_id):
+            self.calls.append(("stop", guild_id, voice_channel_id))
+            return {"status": "stopped"}, 200
+
+        self.server = InternalApiServer(start_func, stop_func, secret=SECRET)
+        self.client = TestClient(TestServer(self.server.app))
+        await self.client.start_server()
+
+    async def asyncTearDown(self):
+        await self.client.close()
+
+    async def test_auth_required(self):
+        resp = await self.client.post(
+            "/internal/tts/start",
+            json={"guild_id": 1, "voice_channel_id": 10, "text_channel_id": 11},
+        )
+        self.assertEqual(resp.status, 401)
+        resp = await self.client.post(
+            "/internal/tts/start",
+            json={"guild_id": 1, "voice_channel_id": 10, "text_channel_id": 11},
+            headers={"X-TTS-Internal-Secret": "wrong"},
+        )
+        self.assertEqual(resp.status, 401)
+        self.assertEqual(self.calls, [])
+
+    async def test_start_stop_and_string_ids(self):
+        headers = {"X-TTS-Internal-Secret": SECRET}
+        resp = await self.client.post(
+            "/internal/tts/start",
+            json={
+                "guild_id": "1",
+                "voice_channel_id": "10",
+                "text_channel_id": "11",
+            },
+            headers=headers,
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual((await resp.json())["status"], "started")
+        resp = await self.client.post(
+            "/internal/tts/stop",
+            json={"guild_id": 1, "voice_channel_id": 10},
+            headers=headers,
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(
+            self.calls, [("start", 1, 10, 11), ("stop", 1, 10)]
+        )
+
+    async def test_invalid_id(self):
+        headers = {"X-TTS-Internal-Secret": SECRET}
+        resp = await self.client.post(
+            "/internal/tts/start",
+            json={"guild_id": "abc", "voice_channel_id": 10, "text_channel_id": 11},
+            headers=headers,
+        )
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(self.calls, [])
+
+    async def test_disabled_without_secret(self):
+        server = InternalApiServer(
+            mock.AsyncMock(), mock.AsyncMock(), secret=""
+        )
+        self.assertFalse(await server.start())
+        self.assertIsNone(server.runner)
+
+
+if __name__ == "__main__":
+    unittest.main()
