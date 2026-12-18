@@ -47,6 +47,10 @@ class VoiceCog(commands.Cog):
         self.voice_clients: dict[SessionKey, discord.VoiceClient] = {}
         self.voice_channels: dict[SessionKey, discord.VoiceChannel] = {}
         self.session_child: dict[SessionKey, ChildEntry] = {}
+        # セッションの開始経路: "manual"（/join）/ "autojoin" / "internal"
+        # （NENELoBo temp-voice 連携の内部API）。内部APIの停止通知で
+        # 手動セッションを切らないための区別。
+        self.session_origin: dict[SessionKey, str] = {}
         self.last_speaker_id: dict[SessionKey, int] = {}
         self.last_speak_time: dict[SessionKey, datetime] = {}
         self.child_pool = ChildPool()
@@ -112,6 +116,7 @@ class VoiceCog(commands.Cog):
         self.voice_clients.pop(key, None)
         self.voice_channels.pop(key, None)
         self.session_child.pop(key, None)
+        self.session_origin.pop(key, None)
         self.last_speaker_id.pop(key, None)
         self.last_speak_time.pop(key, None)
         self.child_pool.release(key)
@@ -137,16 +142,20 @@ class VoiceCog(commands.Cog):
         guild: discord.Guild,
         channel: discord.VoiceChannel,
         text_channel: discord.TextChannel,
+        origin: str = "manual",
     ) -> tuple[discord.VoiceClient, ChildEntry] | None:
         """空き子Bot（無ければ親自身）をリースしてVCへ接続する。
 
-        既に同じVCのセッションがあればそれを返す。
+        既に同じVCのセッションがあればそれを返す。その場合テキスト
+        チャンネルを差し替えるのは手動 /join のときだけ（内部APIや
+        自動参加が既存セッションの読み上げ対象を奪わないため）。
         空きが無ければ None。
         """
         key: SessionKey = (guild.id, channel.id)
         existing = self.voice_clients.get(key)
         if existing is not None and existing.is_connected():
-            self.text_channels[key] = text_channel
+            if origin == "manual":
+                self.text_channels[key] = text_channel
             return existing, self.session_child[key]
 
         entry = self.child_pool.acquire(key)
@@ -173,7 +182,97 @@ class VoiceCog(commands.Cog):
         self.voice_channels[key] = channel
         self.text_channels[key] = text_channel
         self.session_child[key] = entry
+        self.session_origin[key] = origin
         return vc, entry
+
+    # ------------------------------------------------------------------
+    # 内部API（NENELoBo temp-voice 連携）からの開始・停止
+    # ------------------------------------------------------------------
+    async def start_internal_session(
+        self, guild_id: int, voice_channel_id: int, text_channel_id: int
+    ) -> tuple[dict, int]:
+        """一時VCの聞き専テキスト読み上げを開始する（冪等）。
+
+        戻り値は (status dict, HTTP status)。既存セッションがある場合:
+        - internal 起源なら聞き専テキストの差し替えだけして already_active
+          （聞き専が作り直された場合に追随するため）
+        - manual / autojoin 起源なら上書きせず conflict（409）。
+          手動で始めた読み上げを自動連携が奪わないため。
+        子Bot（親フォールバック含む）が足りなければ no_free_child（503）。
+        """
+        key: SessionKey = (guild_id, voice_channel_id)
+        existing = self.voice_clients.get(key)
+        if existing is not None and existing.is_connected():
+            origin = self.session_origin.get(key, "manual")
+            if origin != "internal":
+                return (
+                    {"status": "conflict", "origin": origin},
+                    409,
+                )
+            guild = self.bot.get_guild(guild_id)
+            text_channel = guild.get_channel(text_channel_id) if guild else None
+            if text_channel is None:
+                return ({"status": "text_channel_not_found"}, 404)
+            self.text_channels[key] = text_channel
+            return ({"status": "already_active"}, 200)
+
+        guild = self.bot.get_guild(guild_id)
+        if guild is None:
+            return ({"status": "guild_not_found"}, 404)
+        channel = guild.get_channel(voice_channel_id)
+        if channel is None or not hasattr(channel, "connect"):
+            return ({"status": "voice_channel_not_found"}, 404)
+        text_channel = guild.get_channel(text_channel_id)
+        if text_channel is None:
+            return ({"status": "text_channel_not_found"}, 404)
+
+        self.audio_engine.start()
+        try:
+            connected = await self.connect_session(
+                guild, channel, text_channel, origin="internal"
+            )
+        except Exception:
+            self.logger.exception(
+                f"Internal API: failed to connect to VC {voice_channel_id}"
+            )
+            return ({"status": "connect_failed"}, 502)
+        if connected is None:
+            return ({"status": "no_free_child"}, 503)
+        _vc, entry = connected
+        self.logger.info(
+            f"Internal API: started reading #{text_channel} in VC "
+            f"{voice_channel_id} (担当: {entry.public_label()})"
+        )
+        return ({"status": "started"}, 200)
+
+    async def stop_internal_session(
+        self, guild_id: int, voice_channel_id: int
+    ) -> tuple[dict, int]:
+        """内部API起源のセッションだけを止める（冪等）。
+
+        セッションが無ければ not_active。manual / autojoin 起源なら
+        切断せず conflict を返す（部屋が空になっても手動セッションは
+        従来の無人自動切断に任せる）。
+        """
+        key: SessionKey = (guild_id, voice_channel_id)
+        vc = self.voice_clients.get(key)
+        if vc is None:
+            return ({"status": "not_active"}, 200)
+        origin = self.session_origin.get(key, "manual")
+        if origin != "internal":
+            return ({"status": "conflict", "origin": origin}, 409)
+        try:
+            if vc.is_connected():
+                await vc.disconnect()
+        except Exception:
+            self.logger.exception(
+                f"Internal API: failed to disconnect VC {voice_channel_id}"
+            )
+        self._cleanup_session(key)
+        self.logger.info(
+            f"Internal API: stopped reading in VC {voice_channel_id}"
+        )
+        return ({"status": "stopped"}, 200)
 
     def session_key_for_member(
         self, guild_id: int, member: discord.Member
@@ -236,7 +335,7 @@ class VoiceCog(commands.Cog):
                 ):
                     try:
                         connected = await self.connect_session(
-                            guild, after.channel, text_channel
+                            guild, after.channel, text_channel, origin="autojoin"
                         )
                         if connected is None:
                             self.logger.warning(
