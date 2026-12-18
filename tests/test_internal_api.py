@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from aiohttp.test_utils import TestClient, TestServer
 
 from cogs.voice import VoiceCog
-from services.child_pool import ChildPool
+from services.child_pool import ChildEntry, ChildPool
 from services.internal_api import InternalApiServer
 
 SECRET = "test-internal-secret"
@@ -120,6 +120,19 @@ class InternalSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "text_channel_not_found")
 
 
+class BotUserIdsTest(unittest.TestCase):
+    def test_parent_and_ready_children_only(self):
+        cog, _guild = make_cog()
+        cog.bot.user = mock.Mock(id=100)
+        cog.child_pool.add(ChildEntry(child_id=201, name="子1", token="x", ready=True))
+        cog.child_pool.add(ChildEntry(child_id=202, name="子2", token="x", ready=False))
+        self.assertEqual(cog.bot_user_ids(), [100, 201])
+        # /child add・remove 相当の増減が即反映される
+        cog.child_pool.get(202).ready = True
+        cog.child_pool.remove(201)
+        self.assertEqual(cog.bot_user_ids(), [100, 202])
+
+
 class InternalApiHttpTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.calls = []
@@ -132,7 +145,13 @@ class InternalApiHttpTest(unittest.IsolatedAsyncioTestCase):
             self.calls.append(("stop", guild_id, voice_channel_id))
             return {"status": "stopped"}, 200
 
-        self.server = InternalApiServer(start_func, stop_func, secret=SECRET)
+        self.bot_ids = [100, 201]
+        self.server = InternalApiServer(
+            start_func,
+            stop_func,
+            bots_func=lambda: list(self.bot_ids),
+            secret=SECRET,
+        )
         self.client = TestClient(TestServer(self.server.app))
         await self.client.start_server()
 
@@ -185,6 +204,24 @@ class InternalApiHttpTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(resp.status, 400)
         self.assertEqual(self.calls, [])
+
+    async def test_bots_requires_auth_and_reflects_current_pool(self):
+        resp = await self.client.get("/internal/tts/bots")
+        self.assertEqual(resp.status, 401)
+        resp = await self.client.get(
+            "/internal/tts/bots",
+            headers={"X-TTS-Internal-Secret": "wrong"},
+        )
+        self.assertEqual(resp.status, 401)
+        headers = {"X-TTS-Internal-Secret": SECRET}
+        resp = await self.client.get("/internal/tts/bots", headers=headers)
+        self.assertEqual(resp.status, 200)
+        # IDは文字列（JS側の精度落ち回避）
+        self.assertEqual((await resp.json())["bot_user_ids"], ["100", "201"])
+        # 子の増減が次の取得に即反映される
+        self.bot_ids = [100, 202]
+        resp = await self.client.get("/internal/tts/bots", headers=headers)
+        self.assertEqual((await resp.json())["bot_user_ids"], ["100", "202"])
 
     async def test_disabled_without_secret(self):
         server = InternalApiServer(
