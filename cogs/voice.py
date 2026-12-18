@@ -188,6 +188,23 @@ class VoiceCog(commands.Cog):
     # ------------------------------------------------------------------
     # 内部API（NENELoBo temp-voice 連携）からの開始・停止
     # ------------------------------------------------------------------
+    def bot_user_ids(self) -> list[int]:
+        """親＋現在ログイン中の子BotのユーザーID一覧。
+
+        NENELoBo が一時VC・聞き専テキストの権限上書きへ含めるための
+        一覧。/child add・remove の結果をそのまま反映するので、
+        NENELoBo 側にIDを手書きさせる必要がない。ログイン完了
+        （ready）前の子はまだVCへ入れないため含めない。
+        """
+        ids: list[int] = []
+        parent_user = getattr(self.bot, "user", None)
+        if parent_user is not None and getattr(parent_user, "id", None):
+            ids.append(int(parent_user.id))
+        for entry in self.child_pool.children():
+            if entry.ready and entry.child_id not in ids:
+                ids.append(entry.child_id)
+        return ids
+
     async def start_internal_session(
         self, guild_id: int, voice_channel_id: int, text_channel_id: int
     ) -> tuple[dict, int]:
