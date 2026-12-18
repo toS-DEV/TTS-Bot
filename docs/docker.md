@@ -48,8 +48,12 @@ compose 側で本来の名前へ写す。
   （`/child add` の所有者判定に必要）
 - `TTS_CHILD_TOKEN_ENCRYPTION_KEY` → `CHILD_TOKEN_ENCRYPTION_KEY`
   （既存の値をそのまま移す。変えると保存済み子トークンが復号できない）
-- BumpServer を使う場合: `TTS_BUMP_SERVER_ENABLED` /
-  `TTS_BUMP_SERVER_SECRET` / `TTS_BUMP_SERVER_PORT` / `TTS_BUMP_BIND`
+- BumpServer を使う場合: `TTS_BUMP_SERVER_ENABLED=true` /
+  `TTS_BUMP_SERVER_SECRET`（ランダム文字列）。送信側は NENELoBo の
+  `bot`（BumpNotice）で、compose が同じ `.env` の値を両サービスへ
+  渡し、宛先も `http://tts-bot:50030/bump` が既定なので、送信側の
+  別途設定は不要。待ち受けはコンテナ間だけ（ホストへポート公開
+  なし）で、未設定/false なら BumpServer は起動しない
 
 内部APIの待ち受けは compose 側で `0.0.0.0:50036` に固定し、ポートは
 ホストへ公開しない（compose ネットワーク内だけ）。Cloudflare Tunnel にも
