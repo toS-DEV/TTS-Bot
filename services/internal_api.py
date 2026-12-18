@@ -12,6 +12,7 @@
 #   TTS_INTERNAL_API_HOST にホストの LAN IP を指定し、ufw で LAN 内
 #   のみに制限すること。Cloudflare Tunnel 等で公開しない。
 import hmac
+import inspect
 import logging
 from collections.abc import Awaitable, Callable
 
@@ -23,6 +24,8 @@ _MAX_BODY_BYTES = 16 * 1024
 # start/stop ハンドラは (status_dict, http_status) を返す。
 StartFunc = Callable[[int, int, int], Awaitable[tuple[dict, int]]]
 StopFunc = Callable[[int, int], Awaitable[tuple[dict, int]]]
+# 親＋ログイン中の子BotのユーザーID一覧を返す（同期・非同期どちらも可）。
+BotsFunc = Callable[[], "list[int] | Awaitable[list[int]]"]
 
 
 def _parse_id(value: object) -> int | None:
@@ -42,6 +45,7 @@ class InternalApiServer:
         self,
         start_func: StartFunc,
         stop_func: StopFunc,
+        bots_func: BotsFunc | None = None,
         host: str = "127.0.0.1",
         port: int = 50036,
         secret: str | None = None,
@@ -49,6 +53,7 @@ class InternalApiServer:
     ):
         self.start_func = start_func
         self.stop_func = stop_func
+        self.bots_func = bots_func
         self.host = host
         self.port = port
         self._secret = secret or ""
@@ -59,6 +64,7 @@ class InternalApiServer:
         self.app.router.add_post("/internal/tts/start", self.handle_start)
         self.app.router.add_post("/internal/tts/stop", self.handle_stop)
         self.app.router.add_get("/internal/healthz", self.handle_healthz)
+        self.app.router.add_get("/internal/tts/bots", self.handle_bots)
 
     def _is_authorized(self, request: web.Request) -> bool:
         if not self._secret:
@@ -121,6 +127,27 @@ class InternalApiServer:
             self.logger.exception("Internal API stop failed")
             return web.json_response({"status": "internal_error"}, status=500)
         return web.json_response(result, status=http_status)
+
+    async def handle_bots(self, request: web.Request) -> web.Response:
+        """親＋ログイン中の子BotのID一覧。NENELoBo が権限上書き用に引く。
+
+        /child add・remove のたびに変わるので、呼ぶたびに現在の
+        プールから作る（キャッシュしない）。IDはJS側の精度落ちを
+        避けるため文字列で返す。
+        """
+        if not self._is_authorized(request):
+            return web.json_response({"status": "unauthorized"}, status=401)
+        if self.bots_func is None:
+            return web.json_response({"status": "not_available"}, status=501)
+        try:
+            result = self.bots_func()
+            if inspect.isawaitable(result):
+                result = await result
+            ids = [str(int(bot_id)) for bot_id in result if int(bot_id) > 0]
+        except Exception:
+            self.logger.exception("Internal API bots failed")
+            return web.json_response({"status": "internal_error"}, status=500)
+        return web.json_response({"status": "ok", "bot_user_ids": ids})
 
     async def handle_healthz(self, request: web.Request) -> web.Response:
         if not self._is_authorized(request):
