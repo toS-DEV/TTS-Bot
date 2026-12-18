@@ -48,12 +48,8 @@ compose 側で本来の名前へ写す。
   （`/child add` の所有者判定に必要）
 - `TTS_CHILD_TOKEN_ENCRYPTION_KEY` → `CHILD_TOKEN_ENCRYPTION_KEY`
   （既存の値をそのまま移す。変えると保存済み子トークンが復号できない）
-- BumpServer を使う場合: `TTS_BUMP_SERVER_ENABLED=true` /
-  `TTS_BUMP_SERVER_SECRET`（ランダム文字列）。送信側は NENELoBo の
-  `bot`（BumpNotice）で、compose が同じ `.env` の値を両サービスへ
-  渡し、宛先も `http://tts-bot:50030/bump` が既定なので、送信側の
-  別途設定は不要。待ち受けはコンテナ間だけ（ホストへポート公開
-  なし）で、未設定/false なら BumpServer は起動しない
+- BumpServer を使う場合: `TTS_BUMP_SERVER_ENABLED` /
+  `TTS_BUMP_SERVER_SECRET` / `TTS_BUMP_SERVER_PORT` / `TTS_BUMP_BIND`
 
 内部APIの待ち受けは compose 側で `0.0.0.0:50036` に固定し、ポートは
 ホストへ公開しない（compose ネットワーク内だけ）。Cloudflare Tunnel にも
@@ -69,16 +65,19 @@ compose 側で本来の名前へ写す。
 
 ## systemd 版からの移行手順
 
+> この節は移行が完了するまでだけ必要な手順。移行後は旧ユニットを
+> muse-work の後片付けタスクで削除し、この節は不要になる。
+
 二重起動すると同じ Bot トークンで2プロセスがログインし、読み上げが
 二重になる。必ず旧を止めてから compose 側を起動する。
 
 1. NENELoBo の `.env` に上記の `TTS_*` を書き足す（旧
    `~/SimpleTTSBot/.env` の値を移す。特に
    `CHILD_TOKEN_ENCRYPTION_KEY` は同じ値にすること）。
-2. 旧サービスを止める: `systemctl --user stop simpleTTSbot`
-   （ユニット名は実環境に合わせる）。止まったことを
-   `systemctl --user status simpleTTSbot` と Discord 上で Bot が
-   オフラインになったことで確認する。
+2. 旧サービスを止める: `sudo systemctl stop simpleTTSbot`
+   （システムユニット `/etc/systemd/system/simpleTTSbot.service`）。
+   止まったことを `systemctl status simpleTTSbot` と Discord 上で
+   Bot がオフラインになったことで確認する。
 3. compose 側を起動する:
    `docker compose -f docker-compose.prod.yml up -d tts-bot`
    healthcheck が healthy になるまで待つ（`docker compose ps`）。
@@ -86,10 +85,13 @@ compose 側で本来の名前へ写す。
    `bash ./update.sh bot`（`depends_on` で tts-bot の healthy を待つ）。
 5. 実機確認: 一時VCに入って聞き専テキストが読み上げられること、
    `/child list` で子Botが復元されていること。
-6. 問題なければ旧ユニットを無効化する:
-   `systemctl --user disable simpleTTSbot`（削除は様子を見てから）。
+6. 問題なければ muse-work の後片付けタスクで旧ユニットを
+   stop＋disable し、ユニットファイルをバックアップして削除する。
+   データ（`~/SimpleTTSBot/data`・`voice_cache`・`Extra`）は
+   Docker 版がマウントしているので消さない。
 
 戻す場合は逆順（compose の `tts-bot` を止めてから systemd 版を起動）。
+ただし手順6でユニットを削除した後は戻せない（バックアップから復元）。
 
 ## 更新手順
 
