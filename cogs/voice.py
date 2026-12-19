@@ -51,6 +51,10 @@ class VoiceCog(commands.Cog):
         # （NENELoBo temp-voice 連携の内部API）。内部APIの停止通知で
         # 手動セッションを切らないための区別。
         self.session_origin: dict[SessionKey, str] = {}
+        # セッションごとに「参加通知済み」の人間メンバーID。
+        # temp-voice では入室イベントと内部APIの開始通知が競合し、
+        # どちらが先でも参加通知が1回だけ読まれるようにするための記録。
+        self.announced_members: dict[SessionKey, set[int]] = {}
         self.last_speaker_id: dict[SessionKey, int] = {}
         self.last_speak_time: dict[SessionKey, datetime] = {}
         self.child_pool = ChildPool()
@@ -117,6 +121,7 @@ class VoiceCog(commands.Cog):
         self.voice_channels.pop(key, None)
         self.session_child.pop(key, None)
         self.session_origin.pop(key, None)
+        self.announced_members.pop(key, None)
         self.last_speaker_id.pop(key, None)
         self.last_speak_time.pop(key, None)
         self.child_pool.release(key)
@@ -183,7 +188,57 @@ class VoiceCog(commands.Cog):
         self.text_channels[key] = text_channel
         self.session_child[key] = entry
         self.session_origin[key] = origin
+        # 接続時点で既に居る人間は「通知済み」として記録する。
+        # manual / autojoin では接続アナウンスが代わりになり、
+        # internal では start_internal_session がこの分を読み上げる。
+        # 入室イベントが後から届いても二重に読まない。
+        self.announced_members[key] = {
+            m.id
+            for m in getattr(channel, "members", [])
+            if not getattr(m, "bot", False)
+        }
         return vc, entry
+
+    async def _enqueue_member_notice(
+        self,
+        member: discord.Member,
+        guild_id: int,
+        voice_channel_id: int,
+        action_text: str,
+    ) -> None:
+        """「○○さんが参加しました」等のメンバー通知をキューへ入れる。"""
+        user_reading, user_effect = (
+            self.user_dict_manager.get_user_data(member.id)
+            if self.user_dict_manager
+            else (None, None)
+        )
+        name_effects: dict[str, bool] = {}
+        if user_effect:
+            name_effects[user_effect] = True
+        if user_reading:
+            name_to_read = user_reading
+        else:
+            clean_name = logic.process_name(
+                member.display_name,
+                self.dict_manager,
+                guild_id=guild_id,
+                user_id=member.id,
+            )
+            name_to_read = f"{clean_name if clean_name else '名無し'}さん"
+        style_uuid, style_id = self.get_style(member.id, guild_id)
+        await self.audio_engine.enqueue(
+            {
+                "guild_id": guild_id,
+                "voice_channel_id": voice_channel_id,
+                "author_id": member.id,
+                "content": f"{name_to_read}{action_text}",
+                "style_uuid": style_uuid,
+                "style_id": style_id,
+                "sequence_number": 0,
+                "total_segments": 1,
+                "effects": cast(dict[str, bool] | None, name_effects),
+            }
+        )
 
     # ------------------------------------------------------------------
     # 内部API（NENELoBo temp-voice 連携）からの開始・停止
@@ -243,6 +298,14 @@ class VoiceCog(commands.Cog):
         if text_channel is None:
             return ({"status": "text_channel_not_found"}, 404)
 
+        # 開始時点で既にVCにいる人間（temp-voice では入口から移動して
+        # きた所有者など）は、入室イベントがセッション作成より先に
+        # 処理されて参加通知を逃していることがある。開始時に読み上げる。
+        present_members = [
+            m
+            for m in getattr(channel, "members", [])
+            if not getattr(m, "bot", False)
+        ]
         self.audio_engine.start()
         try:
             connected = await self.connect_session(
@@ -256,6 +319,10 @@ class VoiceCog(commands.Cog):
         if connected is None:
             return ({"status": "no_free_child"}, 503)
         _vc, entry = connected
+        for member in present_members:
+            await self._enqueue_member_notice(
+                member, guild_id, voice_channel_id, "が参加しました"
+            )
         self.logger.info(
             f"Internal API: started reading #{text_channel} in VC "
             f"{voice_channel_id} (担当: {entry.public_label()})"
@@ -380,35 +447,46 @@ class VoiceCog(commands.Cog):
                         )
 
         # 2. 参加・退出・カメラ・配信通知の読み上げロジック
-        action_text = ""
-        event_channel = after.channel or before.channel
-        notify_key = (guild_id, event_channel.id) if event_channel else None
-        target_vc = self.voice_channels.get(notify_key) if notify_key else None
+        # temp-voice では入口VCから生成VCへ「移動」して入るため、
+        # before.channel が None のときだけを参加とみなすと通知を
+        # 逃す。対象VCへ別の場所から入ってきたら参加、対象VCから
+        # 別の場所へ出ていったら退出として扱う（移動元・移動先の
+        # 両方にセッションがあれば、退出と参加の両方を読む）。
+        before_id = before.channel.id if before.channel else None
+        after_id = after.channel.id if after.channel else None
 
-        if target_vc:
-            # 参加
-            if (
-                before.channel is None
-                and after.channel is not None
-                and after.channel.id == target_vc.id
-            ):
-                action_text = "が参加しました"
+        if before_id is not None and before_id != after_id:
+            leave_key = (guild_id, before_id)
+            if leave_key in self.voice_channels:
+                self.announced_members.setdefault(leave_key, set()).discard(
+                    member.id
+                )
+                await self._enqueue_member_notice(
+                    member, guild_id, before_id, "が退出しました"
+                )
 
-            # 退出
-            elif (
-                before.channel is not None
-                and after.channel is None
-                and before.channel.id == target_vc.id
-            ):
-                action_text = "が退出しました"
+        if after_id is not None and before_id != after_id:
+            join_key = (guild_id, after_id)
+            if join_key in self.voice_channels:
+                announced = self.announced_members.setdefault(join_key, set())
+                # セッション開始時点で在室していて開始時に通知済みの
+                # メンバーは、遅れて届いた入室イベントで二重に読まない
+                if member.id not in announced:
+                    announced.add(member.id)
+                    await self._enqueue_member_notice(
+                        member, guild_id, after_id, "が参加しました"
+                    )
 
-            # カメラ・配信（参加・退出以外のイベントで、対象VCにいる場合）
-            elif after.channel is not None and after.channel.id == target_vc.id:
+        # カメラ・配信（同じVCに居続けているときの状態変化だけ。
+        # 移動と同時の変化は参加・退出通知に含めて二重に読まない）
+        if after_id is not None and before_id == after_id:
+            if (guild_id, after_id) in self.voice_channels:
                 b_video = getattr(before, "self_video", False)
                 a_video = getattr(after, "self_video", False)
                 b_stream = getattr(before, "self_stream", False)
                 a_stream = getattr(after, "self_stream", False)
 
+                action_text = ""
                 if not b_video and a_video:
                     action_text = "がカメラを開始しました"
                 elif b_video and not a_video:
@@ -417,46 +495,10 @@ class VoiceCog(commands.Cog):
                     action_text = "がライブ配信を開始しました"
                 elif b_stream and not a_stream:
                     action_text = "がライブ配信を終了しました"
-
-        if action_text:
-            # ユーザー辞書から読みとエフェクトを取得
-            user_reading, user_effect = (
-                self.user_dict_manager.get_user_data(member.id)
-                if self.user_dict_manager
-                else (None, None)
-            )
-
-            name_effects: dict[str, bool] = {}
-            if user_effect:
-                name_effects[user_effect] = True
-
-            if user_reading:
-                name_to_read = user_reading
-            else:
-                clean_name = logic.process_name(
-                    member.display_name,
-                    self.dict_manager,
-                    guild_id=guild_id,
-                    user_id=member.id,
-                )
-                name_to_read = f"{clean_name if clean_name else '名無し'}さん"
-
-            full_text = f"{name_to_read}{action_text}"
-            style_uuid, style_id = self.get_style(member.id, guild_id)
-
-            await self.audio_engine.enqueue(
-                {
-                    "guild_id": guild_id,
-                    "voice_channel_id": notify_key[1] if notify_key else 0,
-                    "author_id": member.id,
-                    "content": full_text,
-                    "style_uuid": style_uuid,
-                    "style_id": style_id,
-                    "sequence_number": 0,
-                    "total_segments": 1,
-                    "effects": cast(dict[str, bool] | None, name_effects),
-                }
-            )
+                if action_text:
+                    await self._enqueue_member_notice(
+                        member, guild_id, after_id, action_text
+                    )
 
         # 2. 自動切断ロジック (VCにBot以外のメンバーがいなくなったとき)
         if before.channel:
