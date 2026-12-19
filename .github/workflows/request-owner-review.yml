@@ -1,0 +1,124 @@
+# CODEOWNERSによる自動レビュー依頼はprivateリポジトリでは有料プランでないと
+# 効かないため、代わりにこのワークフローでオーナーへレビューを依頼する。
+# pull_request_targetを使うのは、フォークからのPRでも書き込み可能な
+# GITHUB_TOKENで動かすため。PRのコードは一切チェックアウト・実行せず、
+# レビュアー追加のAPIだけを叩く。
+name: Request owner review
+
+"on":
+  pull_request_target:
+    types: [opened, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "対象のPR番号（空欄ならopenなPRすべてに後付け）"
+        required: false
+        type: string
+
+permissions:
+  pull-requests: write
+
+jobs:
+  request-review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      API_URL: ${{ github.api_url }}
+      REPO: ${{ github.repository }}
+      EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+      INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+      REVIEWER: wamom-question
+    steps:
+      - name: Request review from owner
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.error, urllib.request
+
+          API = os.environ["API_URL"].rstrip("/")
+          REPO = os.environ["REPO"]
+          REVIEWER = os.environ["REVIEWER"]
+          TOKEN = os.environ["GITHUB_TOKEN"]
+
+          def call(method, path, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(
+                  API + path, data=data, method=method,
+                  headers={
+                      "Authorization": f"Bearer {TOKEN}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "Content-Type": "application/json",
+                  })
+              with urllib.request.urlopen(req, timeout=30) as res:
+                  raw = res.read().decode()
+                  return json.loads(raw) if raw else None
+
+          def get_all(path):
+              items, page = [], 1
+              while True:
+                  sep = "&" if "?" in path else "?"
+                  batch = call("GET", f"{path}{sep}per_page=100&page={page}")
+                  items.extend(batch)
+                  if len(batch) < 100:
+                      return items
+                  page += 1
+
+          input_pr = (os.environ.get("INPUT_PR_NUMBER") or "").strip()
+          event_pr = (os.environ.get("EVENT_PR_NUMBER") or "").strip()
+          if input_pr:
+              if not input_pr.isdigit():
+                  print(f"::error::pr_number must be a number: {input_pr!r}")
+                  sys.exit(2)
+              targets = [int(input_pr)]
+          elif event_pr:
+              targets = [int(event_pr)]
+          else:
+              targets = [pr["number"] for pr in
+                         get_all(f"/repos/{REPO}/pulls?state=open")]
+
+          print(f"targets: {targets}")
+          failures = []
+          for number in targets:
+              try:
+                  pr = call("GET", f"/repos/{REPO}/pulls/{number}")
+                  author = (pr.get("user") or {}).get("login")
+                  requested = [r.get("login") for r in
+                               pr.get("requested_reviewers") or []]
+                  if pr.get("state") != "open":
+                      print(f"#{number}: skip (not open)")
+                      continue
+                  if pr.get("draft"):
+                      print(f"#{number}: skip (draft)")
+                      continue
+                  if author == REVIEWER:
+                      print(f"#{number}: skip (author is the reviewer)")
+                      continue
+                  if REVIEWER in requested:
+                      print(f"#{number}: skip (already requested)")
+                      continue
+                  reviews = get_all(f"/repos/{REPO}/pulls/{number}/reviews")
+                  decided = [r for r in reviews
+                             if (r.get("user") or {}).get("login") == REVIEWER
+                             and r.get("state") in ("APPROVED",
+                                                    "CHANGES_REQUESTED")]
+                  if decided:
+                      print(f"#{number}: skip (already reviewed)")
+                      continue
+                  result = call(
+                      "POST",
+                      f"/repos/{REPO}/pulls/{number}/requested_reviewers",
+                      {"reviewers": [REVIEWER]})
+                  now = [r.get("login") for r in
+                         result.get("requested_reviewers") or []]
+                  if REVIEWER not in now:
+                      raise RuntimeError(f"reviewer not in response: {now}")
+                  print(f"#{number}: requested review from {REVIEWER}")
+              except Exception as exc:  # noqa: BLE001 - report and fail the job
+                  failures.append(number)
+                  print(f"::error::#{number}: {exc}")
+
+          if failures:
+              print(f"failed PRs: {failures}")
+              sys.exit(1)
+          PY
