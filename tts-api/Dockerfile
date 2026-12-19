@@ -28,9 +28,11 @@ COPY tts-api/app.py /app/tts-api/app.py
 USER 10001:10001
 EXPOSE 50033
 
-# liveness はエンジン到達性に依存しない /v1/speakers で見る
-# （/healthz はエンジン込みの状態を返す）
+# liveness は /healthz で見る。healthz はエンジンをプローブしない
+# 仕様（オンデマンド起動・待機停止のため）なので、healthcheck で
+# エンジンが起こされることはない。/v1/speakers はエンジンへ
+# 接続するため healthcheck には使わないこと
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:50033/v1/speakers', timeout=3)"
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:50033/healthz', timeout=3)"
 
 CMD ["python", "/app/tts-api/app.py"]
