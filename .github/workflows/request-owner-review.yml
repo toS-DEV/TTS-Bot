@@ -1,13 +1,14 @@
-# CODEOWNERSによる自動レビュー依頼はprivateリポジトリでは有料プランでないと
-# 効かないため、代わりにこのワークフローでオーナーへレビューを依頼する。
-# pull_request_targetを使うのは、フォークからのPRでも書き込み可能な
-# GITHUB_TOKENで動かすため。PRのコードは一切チェックアウト・実行せず、
+# オーナーへのレビュー依頼を後付けするための手動実行ワークフロー。
+# このリポジトリは公開リポジトリなので、通常のPRではCODEOWNERS
+# （* @wamom-question）による自動レビュー依頼が効く。
+# pull_request_targetは2026-12-02から公開リポジトリでは既定で
+# ブロックされ起動失敗になるため、トリガーには入れていない。
+# レビュー依頼が付いていないPRがあったときだけ、workflow_dispatchで
+# 手動実行して後付けする。PRのコードは一切チェックアウト・実行せず、
 # レビュアー追加のAPIだけを叩く。
 name: Request owner review
 
 "on":
-  pull_request_target:
-    types: [opened, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       pr_number:
