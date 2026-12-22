@@ -111,6 +111,17 @@ class AudioEngine:
             .rstrip("/")
             or "http://127.0.0.1:50032"
         )
+        # 読み上げセッション中だけエンジンを起こし続ける keepalive の間隔。
+        # エンジンの待機停止までの時間はこのリポジトリからは分からないため、
+        # 既定は十分短い60秒。0以下で無効化できる。
+        try:
+            self.keepalive_interval = float(
+                os.getenv("COEIROINK_KEEPALIVE_INTERVAL_SEC", "60")
+            )
+        except ValueError:
+            self.keepalive_interval = 60.0
+        self._keepalive_sessions: set[SessionKey] = set()
+        self._keepalive_task: asyncio.Task[None] | None = None
 
         self.queue: asyncio.Queue[TTSQueueItem] = asyncio.Queue()
         self.api_semaphore = asyncio.Semaphore(1)
@@ -152,6 +163,11 @@ class AudioEngine:
         されたセグメントは欠番としてタイムアウトでスキップされる）。"""
         self._running = False
 
+        if self._keepalive_task is not None:
+            self._keepalive_task.cancel()
+            self._keepalive_task = None
+        self._keepalive_sessions.clear()
+
         if self._dispatcher_task is not None:
             self._dispatcher_task.cancel()
             self._dispatcher_task = None
@@ -166,6 +182,61 @@ class AudioEngine:
 
         for key in self.is_reading:
             self.is_reading[key] = False
+
+    # ------------------------------------------------------------------
+    # COEIROINK keepalive（セッション中だけエンジンを寝かせない）
+    # ------------------------------------------------------------------
+    def notify_session_started(self, key: SessionKey) -> None:
+        """読み上げセッション開始を通知する。
+
+        セッションが1つ以上ある間だけ keepalive タスクを回し、開始直後に
+        一度エンジンへ触って起こしておく。手動 /join・autojoin・内部APIの
+        どの経路でも connect_session から呼ばれる。
+        """
+        if self.keepalive_interval <= 0:
+            return
+        self._keepalive_sessions.add(key)
+        if self._keepalive_task is None or self._keepalive_task.done():
+            self._keepalive_task = asyncio.get_running_loop().create_task(
+                self._keepalive_loop(), name="tts-engine-keepalive"
+            )
+
+    def notify_session_ended(self, key: SessionKey) -> None:
+        """読み上げセッション終了を通知する。最後の1つが終わったら止める。"""
+        self._keepalive_sessions.discard(key)
+        if not self._keepalive_sessions and self._keepalive_task is not None:
+            self._keepalive_task.cancel()
+            self._keepalive_task = None
+
+    async def _keepalive_loop(self) -> None:
+        while self._keepalive_sessions:
+            await self.ping_engine()
+            if not self._keepalive_sessions:
+                break
+            await asyncio.sleep(self.keepalive_interval)
+
+    async def ping_engine(self) -> bool:
+        """エンジンへ軽いリクエストを送る。失敗しても例外を出さない。"""
+        url = f"{self.coeiroink_base_url}/v1/speakers"
+
+        def call_api() -> requests.Response:
+            # スリープ明けの起動待ちを見込んで長めに待つ。
+            return requests.get(url=url, timeout=30)
+
+        try:
+            response = await asyncio.to_thread(call_api)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self.logger.warning(f"Engine keepalive failed: {e}")
+            return False
+        if response.status_code != 200:
+            self.logger.warning(
+                "Engine keepalive failed: COEIROINK returned %s",
+                response.status_code,
+            )
+            return False
+        return True
 
     # ------------------------------------------------------------------
     # 公開インターフェース: 投入
