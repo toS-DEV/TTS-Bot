@@ -11,6 +11,14 @@ Discordのテキストチャンネルの投稿を COEIROINK で読み上げるBo
 
 ## セットアップ
 
+本番は Docker 運用。イメージは main への push で CI が
+`ghcr.io/tos-dev/tts-bot:latest` へ公開し、NENELoBo の compose に
+`tts-bot` サービスとして同居させる。手順は
+[docs/docker.md](docs/docker.md) を参照。旧 systemd 版
+（`simpleTTSbot.service` と rsync 更新の `update.sh`）は廃止した。
+
+ローカル開発で直接動かす場合:
+
 ```bash
 uv sync
 cp .env.example .env
