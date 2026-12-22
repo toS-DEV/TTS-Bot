@@ -55,6 +55,10 @@ class VoiceCog(commands.Cog):
         # temp-voice では入室イベントと内部APIの開始通知が競合し、
         # どちらが先でも参加通知が1回だけ読まれるようにするための記録。
         self.announced_members: dict[SessionKey, set[int]] = {}
+        # 内部API開始のうち、エンジン起床待ち〜接続を背景で進めている
+        # もの。NENELoBo側のHTTPタイムアウト（3秒＋リトライ1回）と
+        # 衝突しないよう、開始応答は即返して接続は非同期に行う。
+        self._pending_internal_starts: dict[SessionKey, asyncio.Task[None]] = {}
         self.last_speaker_id: dict[SessionKey, int] = {}
         self.last_speak_time: dict[SessionKey, datetime] = {}
         self.child_pool = ChildPool()
@@ -168,6 +172,10 @@ class VoiceCog(commands.Cog):
         if entry is None:
             return None
         try:
+            # エンジンが生成可能になってからVCへ入る。起きていれば
+            # 即座に通り、タイムアウトしても接続自体は続行する
+            # （読み上げが全く始まらない事態を避けるため）。
+            await self.audio_engine.wait_engine_ready()
             if entry.is_parent:
                 vc = await channel.connect()
             else:
@@ -181,7 +189,7 @@ class VoiceCog(commands.Cog):
                 if not isinstance(child_channel, discord.VoiceChannel):
                     raise RuntimeError("child bot cannot see the voice channel")
                 vc = await child_channel.connect()
-        except Exception:
+        except BaseException:
             self.child_pool.release(key)
             raise
         self.voice_clients[key] = vc
@@ -302,36 +310,69 @@ class VoiceCog(commands.Cog):
         if text_channel is None:
             return ({"status": "text_channel_not_found"}, 404)
 
-        # 開始時点で既にVCにいる人間（temp-voice では入口から移動して
-        # きた所有者など）は、入室イベントがセッション作成より先に
-        # 処理されて参加通知を逃していることがある。開始時に読み上げる。
-        present_members = [
-            m
-            for m in getattr(channel, "members", [])
-            if not getattr(m, "bot", False)
-        ]
+        # エンジン起床待ちで接続まで時間がかかることがあるため、
+        # 開始は背景タスクで進めて応答は即返す。NENELoBo側のHTTP
+        # タイムアウト（3秒＋リトライ1回）と衝突させないためで、
+        # 再送が来ても pending 中なら二重に開始しない。
+        pending = self._pending_starts()
+        task = pending.get(key)
+        if task is not None and not task.done():
+            return ({"status": "accepted"}, 202)
         self.audio_engine.start()
-        try:
-            connected = await self.connect_session(
-                guild, channel, text_channel, origin="internal"
-            )
-        except Exception:
-            self.logger.exception(
-                f"Internal API: failed to connect to VC {voice_channel_id}"
-            )
-            return ({"status": "connect_failed"}, 502)
-        if connected is None:
-            return ({"status": "no_free_child"}, 503)
-        _vc, entry = connected
-        for member in present_members:
-            await self._enqueue_member_notice(
-                member, guild_id, voice_channel_id, "が参加しました"
-            )
-        self.logger.info(
-            f"Internal API: started reading #{text_channel} in VC "
-            f"{voice_channel_id} (担当: {entry.public_label()})"
+        task = asyncio.get_running_loop().create_task(
+            self._run_internal_start(guild, channel, text_channel),
+            name=f"tts-internal-start-{guild_id}-{voice_channel_id}",
         )
-        return ({"status": "started"}, 200)
+        pending[key] = task
+        return ({"status": "accepted"}, 202)
+
+    def _pending_starts(self) -> dict[SessionKey, asyncio.Task[None]]:
+        pending = getattr(self, "_pending_internal_starts", None)
+        if pending is None:
+            pending = {}
+            self._pending_internal_starts = pending
+        return pending
+
+    async def _run_internal_start(self, guild, channel, text_channel) -> None:
+        guild_id = guild.id
+        voice_channel_id = channel.id
+        key: SessionKey = (guild_id, voice_channel_id)
+        try:
+            # 開始時点で既にVCにいる人間（temp-voice では入口から移動して
+            # きた所有者など）は、入室イベントがセッション作成より先に
+            # 処理されて参加通知を逃していることがある。開始時に読み上げる。
+            present_members = [
+                m
+                for m in getattr(channel, "members", [])
+                if not getattr(m, "bot", False)
+            ]
+            try:
+                connected = await self.connect_session(
+                    guild, channel, text_channel, origin="internal"
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.logger.exception(
+                    f"Internal API: failed to connect to VC {voice_channel_id}"
+                )
+                return
+            if connected is None:
+                self.logger.warning(
+                    f"Internal API: no free child for VC {voice_channel_id}"
+                )
+                return
+            _vc, entry = connected
+            for member in present_members:
+                await self._enqueue_member_notice(
+                    member, guild_id, voice_channel_id, "が参加しました"
+                )
+            self.logger.info(
+                f"Internal API: started reading #{text_channel} in VC "
+                f"{voice_channel_id} (担当: {entry.public_label()})"
+            )
+        finally:
+            self._pending_starts().pop(key, None)
 
     async def stop_internal_session(
         self, guild_id: int, voice_channel_id: int
@@ -343,6 +384,17 @@ class VoiceCog(commands.Cog):
         従来の無人自動切断に任せる）。
         """
         key: SessionKey = (guild_id, voice_channel_id)
+        # 起床待ち〜接続の背景タスクが残っていたら止める。
+        # 部屋が空になった後に遅れて入ってこないようにするため。
+        pending_task = self._pending_starts().pop(key, None)
+        if pending_task is not None and not pending_task.done():
+            pending_task.cancel()
+            try:
+                await pending_task
+            except asyncio.CancelledError:
+                pass
+            self._cleanup_session(key)
+            return ({"status": "stopped"}, 200)
         vc = self.voice_clients.get(key)
         if vc is None:
             return ({"status": "not_active"}, 200)
