@@ -79,6 +79,7 @@ def make_cog():
     cog.last_speak_time = {}
     cog.child_pool = ChildPool()
     cog.audio_engine = mock.Mock()
+    cog.audio_engine.wait_engine_ready = mock.AsyncMock(return_value=True)
     cog.audio_engine.enqueue = mock.AsyncMock()
     cog.config_store = mock.Mock()
     cog.config_store.get_auto_join_config = lambda guild_id: None
@@ -112,6 +113,7 @@ class VoiceNoticeTest(unittest.IsolatedAsyncioTestCase):
         cog, guild = make_cog()
         member = make_member(guild=guild)
         await cog.start_internal_session(1, 20, 21)
+        await cog._pending_internal_starts[(1, 20)]
         cog.audio_engine.enqueue.reset_mock()
 
         await cog.on_voice_state_update(
@@ -128,6 +130,7 @@ class VoiceNoticeTest(unittest.IsolatedAsyncioTestCase):
         other = make_member(502, guild=guild)
         guild.channels[20].members = [member, other]
         await cog.start_internal_session(1, 20, 21)
+        await cog._pending_internal_starts[(1, 20)]
         cog.audio_engine.enqueue.reset_mock()
 
         guild.channels[20].members = [other]
@@ -172,7 +175,8 @@ class VoiceNoticeTest(unittest.IsolatedAsyncioTestCase):
         guild.channels[20].members = [member]
 
         result, status = await cog.start_internal_session(1, 20, 21)
-        self.assertEqual((result["status"], status), ("started", 200))
+        await cog._pending_internal_starts[(1, 20)]
+        self.assertEqual((result["status"], status), ("accepted", 202))
         self.assertEqual(enqueued(cog), [(20, "たろうさんが参加しました")])
 
         # 遅れて届いた入室イベントでは二重に読まない
@@ -194,6 +198,7 @@ class VoiceNoticeTest(unittest.IsolatedAsyncioTestCase):
         other = make_member(502, guild=guild)
         guild.channels[20].members = [member, other]
         await cog.start_internal_session(1, 20, 21)
+        await cog._pending_internal_starts[(1, 20)]
         cog.audio_engine.enqueue.reset_mock()
 
         guild.channels[20].members = [other]
@@ -227,6 +232,7 @@ class VoiceNoticeTest(unittest.IsolatedAsyncioTestCase):
         member = make_member(guild=guild)
         guild.channels[20].members = [member]
         await cog.start_internal_session(1, 20, 21)
+        await cog._pending_internal_starts[(1, 20)]
         cog.audio_engine.enqueue.reset_mock()
 
         await cog.on_voice_state_update(
