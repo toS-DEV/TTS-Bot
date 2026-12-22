@@ -31,6 +31,7 @@ uv run python bot.py
 | `ROOT_USER_IDS` | root辞書レイヤーを編集できるユーザーID（カンマ区切り） |
 | `OWNER_ID` | オーナーID（root権限を兼ねる） |
 | `COEIROINK_BASE_URL` | COEIROINK エンジンのURL |
+| `COEIROINK_KEEPALIVE_INTERVAL_SEC` | 読み上げセッション中にエンジンへ触る間隔（秒、既定60、0以下で無効） |
 | `BUMP_SERVER_ENABLED` | BumpServer（独自機能）の有効化。デフォルト無効 |
 | `BUMP_SERVER_HOST` / `BUMP_SERVER_PORT` | BumpServer の待機アドレス・ポート |
 | `BUMP_SERVER_SECRET` | BumpServer の共有シークレット（有効化時は必須） |
