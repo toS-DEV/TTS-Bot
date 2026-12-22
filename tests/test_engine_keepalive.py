@@ -117,6 +117,7 @@ class VoiceCogHookTest(unittest.IsolatedAsyncioTestCase):
         cog.last_speak_time = {}
         cog.child_pool = ChildPool()
         cog.audio_engine = mock.Mock()
+        cog.audio_engine.wait_engine_ready = mock.AsyncMock(return_value=True)
 
         voice_client = SimpleNamespace(is_connected=lambda: True)
         channel = SimpleNamespace(
@@ -131,6 +132,104 @@ class VoiceCogHookTest(unittest.IsolatedAsyncioTestCase):
 
         cog._cleanup_session((1, 10))
         cog.audio_engine.notify_session_ended.assert_called_once_with((1, 10))
+
+
+class WaitEngineReadyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_ready_immediately(self):
+        engine = make_engine()
+        engine.wake_timeout = 60
+        engine.wake_poll_interval = 0.01
+        calls = []
+
+        async def fake_ping(timeout=30):
+            calls.append(timeout)
+            return True
+
+        engine.ping_engine = fake_ping
+        self.assertTrue(await engine.wait_engine_ready())
+        self.assertEqual(len(calls), 1)
+
+    async def test_polls_until_ready(self):
+        engine = make_engine()
+        engine.wake_timeout = 5
+        engine.wake_poll_interval = 0.01
+        results = iter([False, False, True])
+        calls = []
+
+        async def fake_ping(timeout=30):
+            calls.append(timeout)
+            return next(results)
+
+        engine.ping_engine = fake_ping
+        self.assertTrue(await engine.wait_engine_ready())
+        self.assertEqual(len(calls), 3)
+
+    async def test_timeout_returns_false(self):
+        engine = make_engine()
+        engine.wake_timeout = 0.05
+        engine.wake_poll_interval = 0.01
+        calls = []
+
+        async def fake_ping(timeout=30):
+            calls.append(timeout)
+            return False
+
+        engine.ping_engine = fake_ping
+        self.assertFalse(await engine.wait_engine_ready())
+        self.assertGreaterEqual(len(calls), 2)
+        # 1回の確認timeoutは残り時間以内に収まる
+        self.assertTrue(all(t <= 0.05 for t in calls))
+
+    async def test_disabled_when_timeout_not_positive(self):
+        engine = make_engine()
+        engine.wake_timeout = 0
+        engine.ping_engine = mock.AsyncMock(return_value=False)
+        self.assertTrue(await engine.wait_engine_ready())
+        engine.ping_engine.assert_not_called()
+
+
+class ConnectWaitsForEngineTest(unittest.IsolatedAsyncioTestCase):
+    def make_cog(self, wait_result):
+        cog = object.__new__(VoiceCog)
+        cog.logger = logging.getLogger("test.voice")
+        cog.text_channels = {}
+        cog.voice_clients = {}
+        cog.voice_channels = {}
+        cog.session_child = {}
+        cog.session_origin = {}
+        cog.announced_members = {}
+        cog.last_speaker_id = {}
+        cog.last_speak_time = {}
+        cog.child_pool = ChildPool()
+        cog.audio_engine = mock.Mock()
+        self.order = []
+
+        async def fake_wait():
+            self.order.append("wait")
+            return wait_result
+
+        cog.audio_engine.wait_engine_ready = fake_wait
+        voice_client = SimpleNamespace(is_connected=lambda: True)
+
+        async def fake_connect():
+            self.order.append("connect")
+            return voice_client
+
+        channel = SimpleNamespace(id=10, name="vc", members=[], connect=fake_connect)
+        guild = SimpleNamespace(id=1, name="guild")
+        return cog, guild, channel
+
+    async def test_waits_before_connect(self):
+        cog, guild, channel = self.make_cog(wait_result=True)
+        connected = await cog.connect_session(guild, channel, SimpleNamespace(id=20))
+        self.assertIsNotNone(connected)
+        self.assertEqual(self.order, ["wait", "connect"])
+
+    async def test_timeout_still_connects(self):
+        cog, guild, channel = self.make_cog(wait_result=False)
+        connected = await cog.connect_session(guild, channel, SimpleNamespace(id=20))
+        self.assertIsNotNone(connected)
+        self.assertEqual(self.order, ["wait", "connect"])
 
 
 if __name__ == "__main__":
