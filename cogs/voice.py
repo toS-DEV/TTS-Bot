@@ -126,6 +126,7 @@ class VoiceCog(commands.Cog):
         self.last_speak_time.pop(key, None)
         self.child_pool.release(key)
         self.audio_engine.clear_session_data(key)
+        self.audio_engine.notify_session_ended(key)
 
     def _cleanup_guild(self, guild_id: int) -> None:
         for key in [k for k in self.voice_clients if k[0] == guild_id]:
@@ -197,6 +198,9 @@ class VoiceCog(commands.Cog):
             for m in getattr(channel, "members", [])
             if not getattr(m, "bot", False)
         }
+        # セッション中はエンジンを寝かせない。開始直後の1回で
+        # スリープ明けも兼ねる（失敗してもセッションは壊れない）。
+        self.audio_engine.notify_session_started(key)
         return vc, entry
 
     async def _enqueue_member_notice(
