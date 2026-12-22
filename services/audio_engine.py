@@ -122,6 +122,23 @@ class AudioEngine:
             self.keepalive_interval = 60.0
         self._keepalive_sessions: set[SessionKey] = set()
         self._keepalive_task: asyncio.Task[None] | None = None
+        # VC接続前にエンジンの起床（生成可能状態）を確認する待ち上限と
+        # ポーリング間隔。コールドスタートを見込んで既定60秒。
+        # 上限0以下で起床待ちを無効化できる。
+        try:
+            self.wake_timeout = float(
+                os.getenv("COEIROINK_WAKE_TIMEOUT_SEC", "60")
+            )
+        except ValueError:
+            self.wake_timeout = 60.0
+        try:
+            self.wake_poll_interval = float(
+                os.getenv("COEIROINK_WAKE_POLL_INTERVAL_SEC", "1")
+            )
+        except ValueError:
+            self.wake_poll_interval = 1.0
+        if self.wake_poll_interval <= 0:
+            self.wake_poll_interval = 1.0
 
         self.queue: asyncio.Queue[TTSQueueItem] = asyncio.Queue()
         self.api_semaphore = asyncio.Semaphore(1)
@@ -215,13 +232,40 @@ class AudioEngine:
                 break
             await asyncio.sleep(self.keepalive_interval)
 
-    async def ping_engine(self) -> bool:
+    async def wait_engine_ready(self) -> bool:
+        """エンジンが生成可能になるまで待つ。起きていれば即座に返る。
+
+        VC接続前に呼ぶ想定。タイムアウトしても例外は出さず False を
+        返す（呼び出し側は接続自体は続行する）。上限0以下なら待たない。
+        """
+        if self.wake_timeout <= 0:
+            return True
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.wake_timeout
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                self.logger.warning(
+                    "Engine wake wait timed out after %.0fs; "
+                    "connecting to VC anyway",
+                    self.wake_timeout,
+                )
+                return False
+            # 1回の確認は短めに切り、ポーリングで起床を拾う。
+            if await self.ping_engine(timeout=min(5.0, remaining)):
+                return True
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                continue
+            await asyncio.sleep(min(self.wake_poll_interval, remaining))
+
+    async def ping_engine(self, timeout: float = 30) -> bool:
         """エンジンへ軽いリクエストを送る。失敗しても例外を出さない。"""
         url = f"{self.coeiroink_base_url}/v1/speakers"
 
         def call_api() -> requests.Response:
             # スリープ明けの起動待ちを見込んで長めに待つ。
-            return requests.get(url=url, timeout=30)
+            return requests.get(url=url, timeout=timeout)
 
         try:
             response = await asyncio.to_thread(call_api)
