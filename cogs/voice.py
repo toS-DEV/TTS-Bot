@@ -809,6 +809,7 @@ class VoiceCog(commands.Cog):
                 await self.audio_engine.enqueue_play_waiting(
                     {
                         "guild_id": guild_id,
+                        "voice_channel_id": key[1],
                         "group_id": group_id,
                         "file_path": se_path,
                         "sequence_number": seq_idx,

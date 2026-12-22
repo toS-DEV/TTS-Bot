@@ -50,8 +50,13 @@ SessionKey = tuple[int, int]
 # 同時に走らせる生成ワーカー数の上限。合成APIは api_semaphore で
 # 直列化されるため、これはキャッシュ命中・SE通過の並行度を決める。
 _GENERATION_WORKERS = 4
-# 欠番セグメントをスキップするまでの待ち時間（従来の30秒相当）。
-_SEGMENT_SKIP_TIMEOUT = 30.0
+# 欠番セグメントをスキップするまでの待ち時間。
+# 合成APIのtimeoutは60秒で、COEIROINKのスリープ明けコールドスタート
+# 込みだと30秒では足りず、生成中のセグメントを再生側が先に捨ててしまう。
+# 生成待ち上限（120秒）の内側で、合成timeout＋起動待ちを見込んで90秒。
+# VC切断は _VC_CHECK_INTERVAL ごとに検知して破棄するので、
+# 長く待っても切断済みセッションを詰まらせることはない。
+_SEGMENT_SKIP_TIMEOUT = 90.0
 # 欠番待ちの間にVC切断を確認する間隔。
 _VC_CHECK_INTERVAL = 1.0
 
@@ -643,7 +648,7 @@ class AudioEngine:
 
         戻り値 True: 状態が変わったので再評価せよ。
         戻り値 False: グループを破棄したので再生を終えよ。
-        タイムアウト（従来30秒相当）で欠番をスキップする。
+        タイムアウト（_SEGMENT_SKIP_TIMEOUT）で欠番をスキップする。
         """
         key = session.key
         guild_id = key[0]
