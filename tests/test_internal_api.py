@@ -69,6 +69,7 @@ def make_cog():
     cog.child_pool = ChildPool()
     cog.audio_engine = mock.Mock()
     cog.audio_engine.enqueue = mock.AsyncMock()
+    cog.audio_engine.wait_engine_ready = mock.AsyncMock(return_value=True)
     cog.user_dict_manager = None
     cog.dict_manager = mock.Mock()
     cog.get_style = lambda user_id, guild_id=None: ("uuid", 0)
@@ -90,7 +91,9 @@ class InternalSessionTest(unittest.IsolatedAsyncioTestCase):
     async def test_start_stop_idempotent(self):
         cog, _guild = make_cog()
         result, status = await cog.start_internal_session(1, 10, 11)
-        self.assertEqual((result["status"], status), ("started", 200))
+        # 起床待ち〜接続は背景タスク。応答は即返る
+        self.assertEqual((result["status"], status), ("accepted", 202))
+        await cog._pending_internal_starts[(1, 10)]
         self.assertEqual(cog.session_origin[(1, 10)], "internal")
         # 再送しても二重接続しない。聞き専が作り直されたら差し替える
         result, status = await cog.start_internal_session(1, 10, 11)
@@ -113,8 +116,12 @@ class InternalSessionTest(unittest.IsolatedAsyncioTestCase):
     async def test_no_free_child(self):
         cog, _guild = make_cog()
         await cog.start_internal_session(1, 10, 11)  # 親フォールバック
+        await cog._pending_internal_starts[(1, 10)]
         result, status = await cog.start_internal_session(1, 20, 21)
-        self.assertEqual((result["status"], status), ("no_free_child", 503))
+        self.assertEqual((result["status"], status), ("accepted", 202))
+        await cog._pending_internal_starts[(1, 20)]
+        # 空きが無ければ接続されずログのみ（応答は背景化のため先に返る）
+        self.assertNotIn((1, 20), cog.voice_clients)
 
     async def test_not_found(self):
         cog, _guild = make_cog()
