@@ -171,7 +171,7 @@ class MyBot(commands.Bot):
         self.bump_server = BumpServer(
             bot=self,
             enqueue_func=self.audio_engine.enqueue,
-            is_vc_connected_func=lambda g_id: bool(self.voice_cog) and any(k[0] == g_id for k in self.voice_cog.voice_clients),
+            voice_channel_ids_func=lambda g_id: self.voice_cog.connected_voice_channel_ids(g_id) if self.voice_cog else [],
             host=host,
             port=port,
             secret=secret,
