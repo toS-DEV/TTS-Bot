@@ -32,7 +32,7 @@ class BumpServer:
         self,
         bot: discord.Client,
         enqueue_func: Callable[[TTSQueueItem], Awaitable[None]],
-        is_vc_connected_func: Callable[[int], bool],
+        voice_channel_ids_func: Callable[[int], list[int]],
         host: str = "127.0.0.1",
         port: int = 50030,
         secret: str | None = None,
@@ -40,7 +40,7 @@ class BumpServer:
     ):
         self.bot = bot
         self.enqueue_func = enqueue_func
-        self.is_vc_connected_func = is_vc_connected_func
+        self.voice_channel_ids_func = voice_channel_ids_func
         self.host = host
         self.port = port
         self._secret = secret or ""
@@ -128,7 +128,11 @@ class BumpServer:
                 self.logger.warning(f"Guild {guild_id} not found.")
                 return web.Response(text="Guild not found", status=404)
 
-            if not self.is_vc_connected_func(guild_id):
+            # 読み上げセッションのあるVC全部で鳴らす。再生アイテムには
+            # voice_channel_id が必須で、無いと再生先セッションを引けず
+            # 捨てられる（EXボイスで起きたのと同じ不具合）。
+            voice_channel_ids = self.voice_channel_ids_func(guild_id)
+            if not voice_channel_ids:
                 return web.Response(text="Accepted but no VC connection", status=202)
 
             audio_file = None
@@ -141,17 +145,20 @@ class BumpServer:
                 log_msg = f"Please Bump sound selected: {audio_file}"
 
             bot_member = guild.me
-            queue_item: TTSQueueItem = {
-                "guild_id": guild_id,
-                "author_id": bot_member.id,
-                "content": original_message,
-                "file_path": audio_file,
-                "sequence_number": 0,
-                "total_segments": 1,
-            }
-
-            await self.enqueue_func(queue_item)
-            self.logger.info(f"✅ {log_msg}")
+            for voice_channel_id in voice_channel_ids:
+                queue_item: TTSQueueItem = {
+                    "guild_id": guild_id,
+                    "voice_channel_id": voice_channel_id,
+                    "author_id": bot_member.id,
+                    "content": original_message,
+                    "file_path": audio_file,
+                    "sequence_number": 0,
+                    "total_segments": 1,
+                }
+                await self.enqueue_func(queue_item)
+            self.logger.info(
+                f"✅ {log_msg} ({len(voice_channel_ids)} VC: {voice_channel_ids})"
+            )
             return web.Response(text="Success", status=200)
 
         except Exception:
