@@ -24,6 +24,8 @@ permissions:
 
 jobs:
   build-and-push:
+    # フォークではGHCRへpushできず失敗通知のノイズになるため上流のみ
+    if: github.repository == 'toS-DEV/TTS-Bot'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
