@@ -74,11 +74,25 @@ class VoiceCog(commands.Cog):
 
     def _update_se_keywords(self):
         self.se_keywords = {}
+        self._se_dir_mtime = None
         if os.path.exists(self.se_dir):
+            self._se_dir_mtime = os.path.getmtime(self.se_dir)
             for file in os.listdir(self.se_dir):
                 if file.endswith((".wav", ".mp3")):
                     name = os.path.splitext(file)[0]
                     self.se_keywords[name] = os.path.join(self.se_dir, file)
+        self.logger.info(
+            f"EXボイス: {len(self.se_keywords)}件を読み込みました ({self.se_dir})"
+        )
+
+    def _reload_se_keywords_if_changed(self):
+        """EX_Voice フォルダにファイルが増減したら再起動なしで拾う。"""
+        try:
+            mtime = os.path.getmtime(getattr(self, "se_dir", ""))
+        except (OSError, TypeError, ValueError):
+            return
+        if mtime != getattr(self, "_se_dir_mtime", None):
+            self._update_se_keywords()
 
     @staticmethod
     def _parse_style_pref(value: object) -> tuple[str, int] | None:
@@ -425,6 +439,14 @@ class VoiceCog(commands.Cog):
         keys = [k for k in self.voice_clients if k[0] == guild_id]
         return keys[0] if len(keys) == 1 else None
 
+    def connected_voice_channel_ids(self, guild_id: int) -> list[int]:
+        """読み上げセッションが接続中のVC ID一覧（Bump通知の宛先）。"""
+        return [
+            key[1]
+            for key, vc in self.voice_clients.items()
+            if key[0] == guild_id and vc.is_connected()
+        ]
+
     # ------------------------------------------------------------------
     # 自動参加 & ボイス状態更新イベント
     # ------------------------------------------------------------------
@@ -767,6 +789,7 @@ class VoiceCog(commands.Cog):
             return
         if self.text_channels.get(key) != message.channel:
             return
+        self._reload_se_keywords_if_changed()
 
         now = discord.utils.utcnow()
         raw_last_time = self.last_speak_time.get(key)
