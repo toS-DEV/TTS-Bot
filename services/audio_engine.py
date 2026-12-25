@@ -840,9 +840,11 @@ class AudioEngine:
             ffmpeg_options += f" {ffmpeg_filters}"
 
         try:
+            # -channel_layout mono を付けるとステレオファイル（Bump音など）が
+            # 入力エラー（exit 234）で再生できない。出力は -ac 2 固定なので
+            # モノラル入力も自動でアップミックスされる。
             current_source = discord.FFmpegPCMAudio(
                 audio_path,
-                before_options="-channel_layout mono",
                 options=ffmpeg_options,
             )
             vc.play(current_source, after=_after)
