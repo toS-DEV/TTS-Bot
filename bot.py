@@ -216,6 +216,7 @@ class MyBot(commands.Bot):
             start_func=self.voice_cog.start_internal_session,
             stop_func=self.voice_cog.stop_internal_session,
             bots_func=self.voice_cog.bot_user_ids,
+            announce_func=self.voice_cog.announce_sound,
             host=host,
             port=port,
             secret=secret,
