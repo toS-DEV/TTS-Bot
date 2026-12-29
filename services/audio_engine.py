@@ -41,11 +41,43 @@ class TTSQueueItem(TypedDict, total=False):
     sequence_number: int
     total_segments: int
     effects: dict[str, bool] | None
+    # 再生音量倍率（announce の鳩時計など、絞って鳴らす音用）。
+    # 無し / None / 1.0 なら従来通りフィルタを付けない。
+    volume: float | None
 
 
 # 再生セッションのキー。(guild_id, voice_channel_id)。
 # voice_channel_id が無い旧形式アイテムは 0 として扱う。
 SessionKey = tuple[int, int]
+
+
+def build_playback_ffmpeg_options(
+    effects: dict[str, bool] | None = None,
+    volume: float | None = None,
+) -> str:
+    """FFmpegPCMAudio の options 文字列を作る。
+
+    effects の -af と volume フィルタは1つの -af にまとめる
+    （-af を2つ渡すと後勝ちで片方が消えるため）。volume が
+    無し / 1.0 / 不正値なら従来通り volume フィルタを付けない。
+    入力レイアウトは指定しない（ステレオ入力が落ちる教訓）。
+    """
+    filters: list[str] = []
+    effects_options = logic.build_ffmpeg_options(effects)
+    if effects_options.startswith('-af "') and effects_options.endswith('"'):
+        inner = effects_options[len('-af "') : -1]
+        if inner:
+            filters.append(inner)
+    if isinstance(volume, (int, float)) and not isinstance(volume, bool):
+        value = float(volume)
+        # announce 側で 0.05..0.30 に縛るが、ここでも暴走値を弾く。
+        if 0.0 < value <= 1.0 and value != 1.0:
+            filters.append(f"volume={value:.3f}")
+    options = "-loglevel panic"
+    if filters:
+        options += f' -af "{",".join(filters)}"'
+    return options
+
 
 # 同時に走らせる生成ワーカー数の上限。合成APIは api_semaphore で
 # 直列化されるため、これはキャッシュ命中・SE通過の並行度を決める。
@@ -581,6 +613,7 @@ class AudioEngine:
                     "sequence_number": seq,
                     "total_segments": total,
                     "effects": item.get("effects"),
+                    "volume": item.get("volume"),
                 }
             )
         finally:
@@ -747,6 +780,7 @@ class AudioEngine:
                         audio_path,
                         next_audio_path=next_path,
                         effects=item.get("effects"),
+                        volume=item.get("volume"),
                     )
                 finally:
                     self.is_reading[key] = False
@@ -814,6 +848,7 @@ class AudioEngine:
         next_audio_path: str | None = None,
         playback_timeout: float = 30.0,
         effects: dict[str, bool] | None = None,
+        volume: float | None = None,
     ) -> None:
         """音声ファイルを再生し、終了まで待機する。
 
@@ -834,10 +869,7 @@ class AudioEngine:
             playback_errors.append(error)
             loop.call_soon_threadsafe(local_event.set)
 
-        ffmpeg_filters = logic.build_ffmpeg_options(effects)
-        ffmpeg_options = "-loglevel panic"
-        if ffmpeg_filters:
-            ffmpeg_options += f" {ffmpeg_filters}"
+        ffmpeg_options = build_playback_ffmpeg_options(effects, volume)
 
         try:
             # -channel_layout mono を付けるとステレオファイル（Bump音など）が
