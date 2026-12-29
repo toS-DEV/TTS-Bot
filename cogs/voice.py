@@ -10,6 +10,7 @@ from discord.ext import commands
 
 import utils.text_processor as logic
 from models.voice_style import Models
+from services.announce_sound import SUPPORTED_SOUNDS, ensure_cuckoo_wav
 from services.audio_engine import AudioEngine
 from services.child_manager import ChildManager
 from services.child_pool import ChildEntry, ChildPool, ChildTokenStore, SessionKey
@@ -446,6 +447,54 @@ class VoiceCog(commands.Cog):
             for key, vc in self.voice_clients.items()
             if key[0] == guild_id and vc.is_connected()
         ]
+
+    async def announce_sound(
+        self,
+        guild_id: int,
+        voice_channel_id: int,
+        sound: str,
+        repeat: int,
+        volume: float,
+    ) -> tuple[dict, int]:
+        """通知音（鳩時計）をセッションのあるVCで鳴らす（内部API用）。
+
+        NENELoBo ポモドーロのフェーズ切替通知。セッションが無ければ
+        自動入室せず no_session（409）を返す。repeat 回分を1グループの
+        セグメントとして順に投入するので、読み上げキュー内でも
+        順序が保たれる。再生アイテムには voice_channel_id が必須
+        （無いと再生先セッションを引けず捨てられる。EXボイス・Bumpで
+        踏んだ不具合の再発防止）。
+        """
+        if sound not in SUPPORTED_SOUNDS:
+            return ({"status": "unsupported_sound"}, 400)
+        key: SessionKey = (guild_id, voice_channel_id)
+        vc = self.voice_clients.get(key)
+        if vc is None or not vc.is_connected():
+            return ({"status": "no_session"}, 409)
+        try:
+            sound_path = str(ensure_cuckoo_wav())
+        except OSError:
+            self.logger.exception("Failed to prepare announce sound")
+            return ({"status": "sound_unavailable"}, 500)
+        group_id = self.audio_engine.generate_group_id(guild_id)
+        for seq in range(repeat):
+            await self.audio_engine.enqueue_play_waiting(
+                {
+                    "guild_id": guild_id,
+                    "voice_channel_id": voice_channel_id,
+                    "group_id": group_id,
+                    "file_path": sound_path,
+                    "sequence_number": seq,
+                    "total_segments": repeat,
+                    "effects": None,
+                    "volume": volume,
+                }
+            )
+        self.logger.info(
+            f"Announce sound queued: {sound} x{repeat} volume={volume} "
+            f"guild={guild_id} vc={voice_channel_id}"
+        )
+        return ({"status": "queued"}, 200)
 
     # ------------------------------------------------------------------
     # 自動参加 & ボイス状態更新イベント
