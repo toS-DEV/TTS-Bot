@@ -78,6 +78,14 @@ NENELoBo が対応する聞き専テキストチャンネルIDと一緒に開始
   - `GET /internal/tts/bots` → `{status, bot_user_ids}`（親＋現在
     ログイン中の子BotのID一覧、文字列。`/child add`・`remove` の
     結果が即反映される）
+  - `POST /internal/tts/announce`
+    `{guild_id, voice_channel_id, sound, repeat, volume}`
+    → `queued` / `no_session`（409、対象VCにセッションなし。
+    自動入室はしない）/ `unsupported_sound`（400）。
+    NENELoBo ポモドーロのフェーズ切替通知用。`sound` は
+    ホワイトリスト（現状 `cuckoo`＝鳩時計のみ。音源はコード合成で
+    `voice_cache/announce/` へ生成キャッシュ）、`repeat` は 1..4、
+    `volume` は 0.05..0.30 へ TTS 側でもクランプする。
   - `GET /internal/healthz`（要認証）
 - 前提: 親Botは聞き専テキストを見て読めること、担当する子Bot（親
   フォールバック含む）は一時VCへ接続・発言できること。親＋子の
